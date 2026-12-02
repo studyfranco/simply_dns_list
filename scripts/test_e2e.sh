@@ -4141,6 +4141,13 @@ else
     record_fail "Convergence contracts"
 fi
 
+if PYTHONDONTWRITEBYTECODE=1 SIMPLY_DNS_LIST_BIN="$PROJECT_ROOT/target/debug/simply_dns_list" \
+    python3 -B "$PROJECT_ROOT/tests_blackbox/run_blackbox.py"; then
+    record_pass "Black-box API and UI suite (REQ-001..REQ-024)"
+else
+    record_fail "Black-box API and UI suite"
+fi
+
 # ── Summary ──────────────────────────────────────────────────────────────────
 
 log_section "E2E Summary"

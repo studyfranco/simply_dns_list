@@ -7,8 +7,38 @@ on:
     branches: [ "master" ]
 
 jobs:
-  test:
-    name: Test & Audit
+  quality-and-traceability:
+    name: Quality & Traceability
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - name: Install cargo-audit
+        run: which cargo-audit || cargo install cargo-audit --locked
+
+      - name: Check formatting
+        run: cargo fmt --all -- --check
+
+      - name: Run Clippy
+        run: cargo clippy --locked --all-targets -- -D warnings
+
+      - name: Run cargo-audit
+        run: cargo audit --deny warnings
+
+      - name: Verify convergence contracts
+        run: ./scripts/verify_convergence.sh
+
+      - name: Verify requirement traceability
+        run: ./scripts/verify_req_traceability.sh
+
+  unit-and-integration:
+    name: Unit & Integration Tests
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
@@ -25,8 +55,9 @@ jobs:
       - name: Run pre-push checks and workspace tests
         run: ./scripts/pre_push.sh --workspace --verbose
 
-  e2e:
-    name: Live browser and database parity
+  blackbox-and-e2e:
+    name: Black-Box & Live E2E
+    needs: [quality-and-traceability, unit-and-integration]
     runs-on: ubuntu-latest
     services:
       postgres:
@@ -64,6 +95,15 @@ jobs:
       - name: Install Chrome
         uses: browser-actions/setup-chrome@v2
         id: chrome
+      - name: Build binary
+        run: cargo build --locked
+      - name: Run black-box suite
+        env:
+          CHROMIUM_BIN: ${{ steps.chrome.outputs.chrome-path }}
+          CHROMIUM_NO_SANDBOX: "1"
+          PYTHONDONTWRITEBYTECODE: "1"
+          SIMPLY_DNS_LIST_BIN: ${{ github.workspace }}/target/debug/simply_dns_list
+        run: PYTHONDONTWRITEBYTECODE=1 CHROMIUM_NO_SANDBOX=1 python3 -B tests_blackbox/run_blackbox.py
       - name: Run live E2E and database contracts
         env:
           CHROMIUM_BIN: ${{ steps.chrome.outputs.chrome-path }}

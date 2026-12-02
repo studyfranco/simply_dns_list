@@ -1803,6 +1803,11 @@ fn workflows_hooks_and_metadata_files_exist() {
         "LICENSE",
         "docker-compose.yml",
         "GOALS.md",
+        "FEATURES.md",
+        "UI_CONTRACT.md",
+        "BENCHMARK_VERIFICATION.md",
+        "scripts/verify_req_traceability.sh",
+        "tests_blackbox/run_blackbox.py",
         "AGENT.MD",
         "README.md",
         "API_REFERENCE.md",
@@ -2002,6 +2007,52 @@ fn onboarding_and_root_documentation_use_placeholder_endpoints() {
     assert_ne!(read("GOALS.md").trim(), "");
 }
 
+fn source_hygiene_self_boundary(value: &str) -> bool {
+    matches!(
+        value,
+        "opt.map"
+            | "node.id"
+            | "existing.id"
+            | "client.post"
+            | "location.pathname"
+            | "document.readyState"
+            | "self.page"
+            | "self.ws"
+            | "urllib.request"
+            | "args.build"
+            | "db.sqlite"
+            | "co.uk"
+            | "list.domains"
+            | "m.name"
+            | "nested.field"
+            | "ast.Call"
+            | "ast.Name"
+            | "ast.parse"
+            | "dec.func.id"
+            | "node.name"
+    )
+}
+
+fn python_or_cdp_boundary(file: &str, line: &str, value: &str) -> bool {
+    dotted_call(line, value)
+        || value == "location.pathname"
+        || (file == "tests_blackbox/cdp_helper.py"
+            && matches!(
+                value,
+                "urllib.request" | "self.ws" | "self.page" | "document.readyState"
+            ))
+        || (file == "tests_blackbox/run_blackbox.py"
+            && matches!(value, "db.sqlite" | "args.build" | "127"))
+        || (file == "tests_blackbox/test_api_blackbox.py"
+            && matches!(value, "list.domains" | "co.uk" | "nested.field" | "m.name"))
+        || value.split_once('.').is_some_and(|(domain, _)| {
+            matches!(
+                domain,
+                "Browser" | "Emulation" | "Log" | "Page" | "Runtime" | "Target"
+            )
+        })
+}
+
 fn protocol_or_parser_boundary(path: &Path, line: &str, value: &str) -> bool {
     let file = path.to_str().expect("UTF-8 policy input path");
     if is_repository_filename(value) && !line.contains(&format!("://{value}")) {
@@ -2029,16 +2080,16 @@ fn protocol_or_parser_boundary(path: &Path, line: &str, value: &str) -> bool {
         {
             line.contains("signing_secret_encrypted:")
         }
-        "scripts/test_dashboard.py" => {
+        "scripts/test_dashboard.py"
+        | "tests_blackbox/cdp_helper.py"
+        | "tests_blackbox/run_blackbox.py"
+        | "tests_blackbox/test_api_blackbox.py"
+        | "tests_blackbox/test_ui_blackbox.py" => python_or_cdp_boundary(file, line, value),
+        "scripts/verify_req_traceability.sh" => {
             dotted_call(line, value)
-                || value == "location.pathname"
-                || value.split_once('.').is_some_and(|(domain, _)| {
-                    matches!(
-                        domain,
-                        "Browser" | "Emulation" | "Log" | "Page" | "Runtime" | "Target"
-                    )
-                })
+                || matches!(value, "ast.Call" | "ast.Name" | "dec.func.id" | "node.name")
         }
+        "BENCHMARK_VERIFICATION.md" => value == "ast.parse" && line.contains("`ast.parse`"),
         "src/lib.rs" => value == "http.request" && line.contains("tracing::debug_span!"),
         "src/stream_analyzer.rs" => {
             value == "SCHILY.realsize" && line.contains("name.starts_with(")
@@ -2080,11 +2131,7 @@ fn protocol_or_parser_boundary(path: &Path, line: &str, value: &str) -> bool {
         "src/decompress.rs" => value == "inner.zip" && line.contains("inner_zip.into_inner()"),
         "src/parsers/csv_parser.rs" => value == "a.sh" && line.contains("example"),
         "tests/source_hygiene.rs" if matches!(value, "example.rs" | "other.rs") => true,
-        "tests/source_hygiene.rs"
-            if matches!(value, "opt.map" | "node.id" | "existing.id" | "client.post") =>
-        {
-            line.contains(value)
-        }
+        "tests/source_hygiene.rs" => source_hygiene_self_boundary(value),
         // Address classes used to prove the SSRF guard and hosts parser reject these inputs.
         "src/sync.rs" | "tests/rbac_and_api_tests.rs" => matches!(
             value.trim_matches(['[', ']']),
@@ -2273,7 +2320,9 @@ fn first_party_policy_inputs() -> BTreeSet<PathBuf> {
             .split_terminator('\0')
             .map(PathBuf::from)
             .filter(|path| {
-                !path.starts_with("vendor") || path == Path::new("vendor/sea-orm/PATCH.md")
+                (!path.starts_with("vendor") || path == Path::new("vendor/sea-orm/PATCH.md"))
+                    && !path.components().any(|c| c.as_os_str() == "__pycache__")
+                    && path.extension().is_none_or(|ext| ext != "pyc")
             })
             .collect();
     }
@@ -2302,6 +2351,7 @@ fn source_distribution_policy_inputs() -> BTreeSet<PathBuf> {
     for dir in [
         "src",
         "tests",
+        "tests_blackbox",
         "static",
         "scripts",
         ".agents",

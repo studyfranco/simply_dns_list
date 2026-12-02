@@ -27,3 +27,6 @@ awk '
 
 cargo audit --deny warnings
 bash -n scripts/test_e2e.sh
+bash -n scripts/verify_req_traceability.sh
+PYTHONDONTWRITEBYTECODE=1 python3 -B -m py_compile tests_blackbox/*.py
+./scripts/verify_req_traceability.sh
