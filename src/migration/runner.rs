@@ -625,7 +625,7 @@ mod tests {
             Arc::new(cipher),
         )?;
         state.master_pin.pin_at_boot(db).await?;
-        let router = crate::create_app(state);
+        let router = crate::create_app(state.clone());
         let contents = format!(
             "large.example.test\n{}",
             "# synthetic padding\n".repeat(10_000)
@@ -668,7 +668,91 @@ mod tests {
                 .snapshot_gzip,
             blob
         );
+        verify_portable_exclusion_snapshot_storage(db, &state.cipher).await?;
         verify_portable_audit_bounds(db).await?;
+        Ok(())
+    }
+
+    async fn verify_portable_exclusion_snapshot_storage(
+        db: &sea_orm::DatabaseConnection,
+        cipher: &crate::crypto::SecretCipher,
+    ) -> TestResult {
+        use crate::entities::{
+            exclusion_group, exclusion_snapshot, exclusion_source, exclusion_source_snapshot,
+            prelude::{
+                ExclusionGroup, ExclusionSnapshot, ExclusionSource, ExclusionSourceSnapshot,
+            },
+        };
+
+        let excl_group_id = Uuid::new_v4();
+        let now = crate::timestamps::now_utc();
+        ExclusionGroup::insert(exclusion_group::ActiveModel {
+            id: Set(excl_group_id),
+            name: Set(format!("portable-excl-{excl_group_id}")),
+            is_global: Set(false),
+            is_active: Set(true),
+            allow_empty: Set(false),
+            cached_count: Set(1),
+            created_at: Set(now),
+            updated_at: Set(now),
+            ..Default::default()
+        })
+        .exec_without_returning(db)
+        .await?;
+
+        let legacy_excl_blob = vec![0x3c; 150_000];
+        ExclusionSnapshot::insert(exclusion_snapshot::ActiveModel {
+            exclusion_group_id: Set(excl_group_id),
+            entry_count: Set(1),
+            snapshot_gzip: Set(legacy_excl_blob.clone()),
+            captured_at: Set(now),
+        })
+        .exec_without_returning(db)
+        .await?;
+        assert_eq!(
+            ExclusionSnapshot::find_by_id(excl_group_id)
+                .one(db)
+                .await?
+                .ok_or("exclusion_snapshot")?
+                .snapshot_gzip,
+            legacy_excl_blob
+        );
+
+        let excl_src_id = Uuid::new_v4();
+        ExclusionSource::insert(exclusion_source::ActiveModel {
+            id: Set(excl_src_id),
+            exclusion_group_id: Set(excl_group_id),
+            name: Set(format!("portable-xsrc-{excl_src_id}")),
+            source_url: Set(cipher.seal("https://allow.example.org/list.txt")?),
+            parser_mode: Set("AUTO".to_owned()),
+            is_active: Set(true),
+            allow_empty: Set(false),
+            cached_count: Set(1),
+            created_at: Set(now),
+            updated_at: Set(now),
+            ..Default::default()
+        })
+        .exec_without_returning(db)
+        .await?;
+
+        let excl_blob = vec![0x5a; 150_000];
+        ExclusionSourceSnapshot::insert(exclusion_source_snapshot::ActiveModel {
+            exclusion_source_id: Set(excl_src_id),
+            snapshot_gzip: Set(excl_blob.clone()),
+            content_sha256: Set(crate::crypto::sha256_hex(&excl_blob)),
+            domains_count: Set(1),
+            updated_at: Set(now),
+        })
+        .exec_without_returning(db)
+        .await?;
+        assert_eq!(
+            ExclusionSourceSnapshot::find_by_id(excl_src_id)
+                .one(db)
+                .await?
+                .ok_or("exclusion_source_snapshot")?
+                .snapshot_gzip,
+            excl_blob
+        );
         Ok(())
     }
 

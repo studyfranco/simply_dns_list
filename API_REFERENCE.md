@@ -252,7 +252,7 @@ Concurrent source refreshes or edits of the same source return `409 Conflict`. C
 - `"min_domains": 1000` requires at least that many valid domains after public suffix filtering. A smaller result fails even when `allow_empty` or `allow_shrink` is enabled. Any previous snapshot stays active. The threshold must be a non-negative integer.
 - JSON `"field"`, `"json_field"`, `"path"`, or `"json_path"` selects a field or dot path. Records missing it are skipped.
 - CSV `"column_index"` (integer) or `"column"` (integer or header name) selects the indicator column. Set `"has_header": false` to read from the first data row. Single-column data also works in explicit `CSV` mode.
-- TAR `"tar_member"` selects a relative file path. `"archive_path_prefix"` selects files under a relative directory. TAR members undergo archive safety checks before selection. Descriptive files named `usage`, `readme`, `license`, `copyright`, or `categories` (including extensions), and `.pdf` or `.doc` members are skipped case-insensitively.
+- TAR `"tar_member"` selects a relative file path. `"archive_path_prefix"` selects files under a relative directory. TAR members undergo archive safety checks before selection. Descriptive files named `usage`, `readme`, `license`, `copyright`, or `categories` (including extensions), and `.pdf`, `.doc`, or `.docx` members are skipped case-insensitively.
 - TAR feeds can be plain, gzip-compressed, or bzip2-compressed. XZ and Zstandard archives are rejected.
   ZIP members can use Stored or Deflate. Deflated ZIP members are rejected when they expand beyond
   200 times the compressed bytes consumed and exceed 64 KiB. The configured byte ceiling applies independently.

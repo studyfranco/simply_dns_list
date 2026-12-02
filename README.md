@@ -198,8 +198,7 @@ children beneath retained recursive blocks. `onlydomains` and `wildcard` retain 
 `list.txt` and expose a companion `/feed/v1/<token>[/<format>]/exceptions.txt` feed, or
 `?mode=standalone` (`onlydomains` omits the blocked parent; `wildcard` drops `*.parent` and retains
 the bare apex `parent`). `hosts` always retains explicit non-excluded subdomains even when
-`dedupe_subdomains_on_plain` is enabled. Wildcard export suppresses any `*.ancestor` rule that
-would cover an excluded domain, while explicit safe children remain blocked. RPZ preserves the
+`dedupe_subdomains_on_plain` is enabled. RPZ preserves the
 excluded FQDN's wildcard block when applicable and emits an apex-only passthrough (`domain CNAME
 rpz-passthru.`). Adblock emits `@@||domain^`. dnsmasq, Unbound, and Control D keep the ancestor
 block and emit a native zone-level exception for the excluded FQDN.

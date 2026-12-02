@@ -38,7 +38,7 @@ Observable functional requirements (`REQ-001`..`REQ-024`) with Gherkin scenarios
 ### REQ-006 — `AUTO` + 11 Explicit Parser Modes
 - **Given** a remote or manual feed in any supported syntax
 - **When** parsed with `AUTO` or an explicit `parser_mode` (`DOMAINS`, `WILDCARD`, `HOSTS`, `ADBLOCK`, `DNSMASQ`, `RPZ`, `UNBOUND`, `URLS`, `CSV`, `JSON`/`JSONL`, `CONTROLD`)
-- **Then** domains are extracted according to the format rules: `CSV` supports `column`/`column_index`/`has_header` and ignores metadata reference columns such as `phish_detail_url`, `JSON`/`JSONL` extracts `field`/`json_path`, and `CONTROLD` retains only active block rules (`do == 0` and `status == 1`).
+- **Then** domains are extracted according to the format rules: `CSV` supports `column`/`column_index`/`has_header` and ignores metadata reference columns such as `phish_detail_url`, `JSON`/`JSONL` extracts `field`/`json_path`, and `CONTROLD` retains only active block rules (`do == 0` and `status != 0`).
 
 ### REQ-007 — IDNA2008 Punycode, RFC 1035 Validation & Dry-Run Diagnostics
 - **Given** candidate domain strings submitted to `POST /api/sources/test-fetch` or source ingestion
@@ -48,7 +48,7 @@ Observable functional requirements (`REQ-001`..`REQ-024`) with Gherkin scenarios
 ### REQ-008 — UT1 TAR Archive Ingestion & Metadata Skipping
 - **Given** a plain, `.gz`, or `.bz2` TAR archive upstream feed (up to 2048 entries)
 - **When** the daemon inspects and extracts domain files (optionally filtered by `tar_member` or `archive_path_prefix`)
-- **Then** archive safety checks run before extraction and descriptive files named `usage`, `readme`, `license`, `copyright`, or `categories` (any extension) as well as `.pdf` and `.doc` members are skipped case-insensitively.
+- **Then** archive safety checks run before extraction and descriptive files named `usage`, `readme`, `license`, `copyright`, or `categories` (any extension) as well as `.pdf`, `.doc`, and `.docx` members are skipped case-insensitively.
 
 ---
 
@@ -81,7 +81,7 @@ Observable functional requirements (`REQ-001`..`REQ-024`) with Gherkin scenarios
 ### REQ-013 — OPNsense `squid` & `squiddot` ACL Formats
 - **Given** an active export endpoint requested as `squid` or `squiddot`
 - **When** a client fetches `/feed/v1/{token}/squid/list.acl` (or `.domains`) or `/feed/v1/{token}/squiddot/list.acl`
-- **Then** `squid` emits bare domains (or leading-dot with `?leading_dot=true`), `squiddot` always prefixes `.domain` and rejects `?leading_dot=false` with `400 Bad Request`, non-ACL extensions (`.txt`, `.pdf`, `.doc`) return `404`, and responses include `Content-Disposition: inline; filename="<safe-slug>.acl"`.
+- **Then** `squid` emits bare domains (or leading-dot with `?leading_dot=true`), `squiddot` always prefixes `.domain` and rejects `?leading_dot=false` with `400 Bad Request`, non-ACL extensions (`.txt`, `.pdf`, `.doc`, `.docx`) return `404`, and responses include `Content-Disposition: inline; filename="<safe-slug>.acl"`.
 
 ### REQ-014 — `squidguard` Category Archive
 - **Given** an active export endpoint linked to active banlist sources

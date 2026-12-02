@@ -112,7 +112,7 @@ pub(crate) fn is_tar_documentation(path: &str) -> bool {
         "usage" | "readme" | "license" | "copyright" | "categories"
     ) || name
         .rsplit_once('.')
-        .is_some_and(|(_, ext)| matches!(ext, "pdf" | "doc"))
+        .is_some_and(|(_, ext)| matches!(ext, "pdf" | "doc" | "docx"))
 }
 
 /// Detects compressed streams and ZIP or TAR archives and decompresses `bytes` with strict streaming

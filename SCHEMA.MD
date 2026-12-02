@@ -10,7 +10,8 @@ in-repo SeaORM/SeaQuery migration runner (`src/migration/runner.rs`), providing 
   `src/migration/`. Index probes use `SchemaManager::has_index` (`sea-schema`).
 - Variable-length fields use `TEXT`. MySQL uses `LONGTEXT` for inline source bodies, source
   parser settings and the upstream and feed credential envelopes so the 8 MiB signed request
-  limit also works on MySQL. Snapshot payloads use `LONGBLOB` on MySQL.
+  limit also works on MySQL. Snapshot payloads store raw Gzip binary bytes (`Vec<u8>`, zero Base64)
+  using `BLOB` on SQLite, `BYTEA` on PostgreSQL, and `LONGBLOB` on MySQL/MariaDB.
 - The forward credential migration renames `export_endpoints.token_secret`, adds credential
   columns, and widens MySQL storage. Startup then converts legacy values in a transaction before
   serving traffic. Token URLs survive the upgrade. With `DNS_LIST_ENCRYPTION_KEY` set, startup
@@ -140,7 +141,7 @@ Isolated 1:1 gzipped Last-Known-Good domain blobs for `list_sources`.
 | `source_id` | `UUID` | `PRIMARY KEY`, `FK -> list_sources.id ON DELETE CASCADE` | `fk_source_snapshots_source` |
 | `exact_count` | `BigInteger` | `NOT NULL`, `DEFAULT 0` | Exact domain count |
 | `wildcard_count` | `BigInteger` | `NOT NULL`, `DEFAULT 0` | Wildcard domain count |
-| `snapshot_gzip` | `Blob` / `LONGBLOB` | `NOT NULL` | Gzip-compressed canonical `*.domain\n` + `domain\n` lines (`LONGBLOB` on MySQL) |
+| `snapshot_gzip` | `BLOB` / `BYTEA` / `LONGBLOB` | `NOT NULL` | Raw Gzip binary bytes (`Vec<u8>`, no Base64) of canonical `*.domain\n` + `domain\n` lines |
 | `content_sha256` | `Text` | `NOT NULL` | SHA-256 hex digest of canonical uncompressed text |
 | `captured_at` | `DateTime` | `NOT NULL` | UTC timestamp |
 
@@ -174,7 +175,7 @@ Isolated 1:1 gzipped Last-Known-Good blobs for remote `exclusion_groups.source_u
 | :--- | :--- | :--- | :--- |
 | `exclusion_group_id` | `UUID` | `PRIMARY KEY`, `FK -> exclusion_groups.id ON DELETE CASCADE` | `fk_exclusion_snapshots_group` |
 | `entry_count` | `BigInteger` | `NOT NULL`, `DEFAULT 0` | Distinct domain count across exact and wildcard entries |
-| `snapshot_gzip` | `Blob` / `LONGBLOB` | `NOT NULL` | Gzip-compressed domain list preserving exact and wildcard scope (`LONGBLOB` on MySQL) |
+| `snapshot_gzip` | `BLOB` / `BYTEA` / `LONGBLOB` | `NOT NULL` | Raw Gzip binary bytes (`Vec<u8>`, no Base64) preserving exact and wildcard scope |
 | `captured_at` | `DateTime` | `NOT NULL` | UTC timestamp |
 
 ### 8. `exclusion_entries`
@@ -203,7 +204,7 @@ Tokenized `/feed/v1/{token_secret}/...` feed definitions owned by an `api_keys` 
 | `token_digest` | `String` | `NOT NULL`, `UNIQUE` | Indexed SHA-256 hex digest of the URL secret |
 | `token_sealed` | `Text` / `LONGTEXT` | `NULL` for legacy conversion | Recoverable token envelope for authorized endpoint responses |
 | `default_format` | `String` | `NOT NULL`, `DEFAULT 'onlydomains'` | Default format tag for `/feed/v1/{token}/list.<ext>` across all 11 formats |
-| `dedupe_subdomains_on_plain` | `Boolean` | `NOT NULL`, `DEFAULT false` | Fold subdomains on `onlydomains` & `hosts` |
+| `dedupe_subdomains_on_plain` | `Boolean` | `NOT NULL`, `DEFAULT false` | Fold subdomains on `onlydomains` (`hosts` always preserves explicit non-excluded subdomains) |
 | `include_header_comments` | `Boolean` | `NOT NULL`, `DEFAULT true` | Prepend native comment header on text formats |
 | `bound_ips` | `Text` | `NULL` | Comma-separated IP/CIDR/hostname ACL |
 | `is_active` | `Boolean` | `NOT NULL`, `DEFAULT true` | Active toggle |
@@ -276,11 +277,11 @@ Individual remote allowlist feeds belonging to an `exclusion_groups` row (multi-
 | `id` | `UUID` | `PRIMARY KEY` | Exclusion source UUID |
 | `exclusion_group_id` | `UUID` | `NOT NULL`, `FK -> exclusion_groups.id ON DELETE CASCADE` | `fk_exclusion_sources_group` |
 | `name` | `String` | `NOT NULL` | Unique within `exclusion_group_id` |
-| `source_url` | `Text` (`LONGTEXT` on MySQL) | `NOT NULL` | Sealed remote HTTP/HTTPS URL |
+| `source_url` | `Text` / `LONGTEXT` | `NOT NULL` | Sealed remote HTTP/HTTPS URL |
 | `parser_mode` | `String` | `NOT NULL`, `DEFAULT 'AUTO'` | `"AUTO"` or explicit parser tag |
-| `parser_config_json` | `Text` (`LONGTEXT` on MySQL) | `NULL` | Optional JSON parser configuration |
+| `parser_config_json` | `Text` / `LONGTEXT` | `NULL` | Optional JSON parser configuration |
 | `auth_header_name` | `String` | `NULL` | Optional HTTP authentication header name |
-| `auth_header_value_encrypted` | `Text` (`LONGTEXT` on MySQL) | `NULL` | Sealed write-only HTTP auth header value |
+| `auth_header_value_encrypted` | `Text` / `LONGTEXT` | `NULL` | Sealed write-only HTTP auth header value |
 | `is_active` | `Boolean` | `NOT NULL`, `DEFAULT true` | Whether this exclusion source is active |
 | `allow_empty` | `Boolean` | `NOT NULL`, `DEFAULT false` | Whether refresh can replace snapshot with 0 entries |
 | `etag` | `Text` | `NULL` | Upstream `ETag` from last successful fetch |
@@ -300,7 +301,7 @@ Isolated 1:1 gzipped Last-Known-Good blobs for `exclusion_sources`.
 | Column | Type | Constraints | Notes |
 | :--- | :--- | :--- | :--- |
 | `exclusion_source_id` | `UUID` | `PRIMARY KEY`, `FK -> exclusion_sources.id ON DELETE CASCADE` | `fk_exclusion_source_snapshots_source` |
-| `snapshot_gzip` | `Blob` (`LONGBLOB` on MySQL) | `NOT NULL` | Gzip-compressed canonical newline list |
+| `snapshot_gzip` | `BLOB` / `BYTEA` / `LONGBLOB` | `NOT NULL` | Raw Gzip binary bytes (`Vec<u8>`, no Base64) of canonical newline list |
 | `content_sha256` | `String` | `NOT NULL` | SHA-256 hex digest of uncompressed snapshot text |
 | `domains_count` | `BigInteger` | `NOT NULL`, `DEFAULT 0` | Distinct domain count in `snapshot_gzip` |
 | `updated_at` | `DateTime` | `NOT NULL` | UTC timestamp when snapshot was captured/updated |

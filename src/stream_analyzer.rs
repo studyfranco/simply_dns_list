@@ -235,6 +235,8 @@ pub fn is_forbidden_content_type(media_type: &str) -> bool {
             media_type,
             "text/html"
                 | "application/pdf"
+                | "application/msword"
+                | "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
                 | "application/x-msdownload"
                 | "application/x-executable"
                 | "application/x-dosexec"
@@ -1606,20 +1608,24 @@ struct ZipMember {
     header: ZipLocalEntry,
     deflate: Option<flate2::Decompress>,
     text: ArchiveText,
+    ignore_content: bool,
     crc: flate2::Crc,
     compressed: u64,
+    decoded_len: u64,
     at_descriptor: bool,
 }
 
 impl ZipMember {
-    fn new(local: ZipLocalEntry) -> Self {
+    fn new(local: ZipLocalEntry, ignore_content: bool) -> Self {
         Self {
             deflate: (local.method == zip::CompressionMethod::Deflated)
                 .then(|| flate2::Decompress::new(false)),
             header: local,
             text: ArchiveText::default(),
+            ignore_content,
             crc: flate2::Crc::new(),
             compressed: 0,
+            decoded_len: 0,
             at_descriptor: false,
         }
     }
@@ -1627,14 +1633,13 @@ impl ZipMember {
     fn sizes(&self) -> ZipSizes {
         ZipSizes {
             compressed: self.compressed,
-            decoded: u64::try_from(self.text.buf.len()).unwrap_or(u64::MAX),
+            decoded: self.decoded_len,
         }
     }
 
     fn push(&mut self, chunk: &[u8], budget: u64, max_bytes: u64) -> Result<(), DecompressError> {
         let len = self
-            .sizes()
-            .decoded
+            .decoded_len
             .saturating_add(u64::try_from(chunk.len()).unwrap_or(u64::MAX));
         if len > budget
             || self
@@ -1657,7 +1662,12 @@ impl ZipMember {
             });
         }
         self.crc.update(chunk);
-        self.text.push(chunk)
+        self.decoded_len = len;
+        if self.ignore_content {
+            Ok(())
+        } else {
+            self.text.push(chunk)
+        }
     }
 
     fn inspect(
@@ -1810,10 +1820,16 @@ impl ZipMember {
         {
             return Err(zip_corrupt());
         }
+        let decoded = if self.ignore_content {
+            Vec::new()
+        } else {
+            self.text.finish()?
+        };
         Ok(ZipRecord {
             header: self.header,
             compressed: self.compressed,
-            decoded: self.text.finish()?,
+            decoded_len: self.decoded_len,
+            decoded,
             crc,
         })
     }
@@ -1822,6 +1838,7 @@ impl ZipMember {
 struct ZipRecord {
     header: ZipLocalEntry,
     compressed: u64,
+    decoded_len: u64,
     decoded: Vec<u8>,
     crc: u32,
 }
@@ -1896,7 +1913,9 @@ impl ZipStreamDecoder {
                     return Ok(false);
                 };
                 self.cursor = local.data_start;
-                self.active = Some(ZipMember::new(local));
+                let ignore_content = std::str::from_utf8(local.name(&self.raw))
+                    .is_ok_and(crate::decompress::is_tar_documentation);
+                self.active = Some(ZipMember::new(local, ignore_content));
                 Ok(true)
             }
             ZIP_CENTRAL_DIR_MAGIC | ZIP_EOCD_MAGIC | ZIP_ZIP64_EOCD_MAGIC => {
@@ -2047,7 +2066,8 @@ impl ZipStreamDecoder {
                 .and_then(Option::take)
                 .ok_or_else(zip_corrupt)?;
             verify_zip_record(&entry, &record, &self.raw, max_bytes)?;
-            if entry.is_dir() {
+            let member_name = entry.name().map_err(|err| map_zip_error(err, max_bytes))?;
+            if entry.is_dir() || crate::decompress::is_tar_documentation(member_name.as_ref()) {
                 continue;
             }
             found_file = true;
@@ -2162,7 +2182,7 @@ fn verify_zip_decoded_size(
     declared: u64,
     max_bytes: u64,
 ) -> Result<(), DecompressError> {
-    let decoded = u64::try_from(record.decoded.len()).unwrap_or(u64::MAX);
+    let decoded = record.decoded_len;
     if declared > max_bytes || decoded > declared {
         return Err(zip_bomb_size(max_bytes));
     }
@@ -2445,6 +2465,8 @@ mod tests {
             "font/woff2",
             "text/html",
             "application/pdf",
+            "application/msword",
+            "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
             "application/x-msdownload",
             "application/x-executable",
             "application/x-dosexec",
@@ -2790,19 +2812,33 @@ mod tests {
             (b"CaTeGoRiEs", b'0', b"categories.example.test\n"),
             (b"manual.PDF", b'0', b"%PDF-1.6\x00"),
             (b"manual.Doc", b'0', b"\xd0\xcf\x11\xe0\x00"),
+            (
+                b"category/notes.Docx",
+                b'0',
+                b"PK\x03\x04docx-binary-ignored\n",
+            ),
         ];
         let tar = tar_fixture(
             &[
                 docs.as_slice(),
-                &[(b"category/domains", b'0', b"valid.example.test\n")],
+                &[
+                    (b"category/domains", b'0', b"valid.example.test\n"),
+                    (b"category/feed.txt", b'0', b"txt-member.example.com\n"),
+                ],
             ]
             .concat(),
             true,
         );
         for bytes in archive_variants(&tar)? {
             let parsed = analyze_fixture(&bytes, 16_384)?;
-            assert_eq!(parsed.tar_paths, ["category/domains"]);
-            assert_eq!(parsed.members, [b"valid.example.test\n".to_vec()]);
+            assert_eq!(parsed.tar_paths, ["category/domains", "category/feed.txt"]);
+            assert_eq!(
+                parsed.members,
+                [
+                    b"valid.example.test\n".to_vec(),
+                    b"txt-member.example.com\n".to_vec()
+                ]
+            );
         }
         assert_eq!(
             analyze_fixture(&tar_fixture(&docs, true), 16_384)
@@ -3043,6 +3079,58 @@ mod tests {
                 .expect_err("invalid PAX path")
                 .flag(),
             Some(StreamFlag::ZipPathTraversal)
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn docx_zip_containers_and_metadata_members_follow_archive_policy() -> TestResult {
+        use std::io::Write;
+        use zip::CompressionMethod;
+        use zip::write::SimpleFileOptions;
+
+        let mut docx_buf = std::io::Cursor::new(Vec::new());
+        {
+            let mut zw = zip::ZipWriter::new(&mut docx_buf);
+            let opts = SimpleFileOptions::default().compression_method(CompressionMethod::Deflated);
+            zw.start_file("[Content_Types].xml", opts)?;
+            zw.write_all(b"<?xml version=\"1.0\" encoding=\"UTF-8\"?><Types/>")?;
+            zw.start_file("word/document.xml", opts)?;
+            zw.write_all(b"<w:document><w:p>docx.example.com</w:p></w:document>")?;
+            zw.finish()?;
+        }
+        let err = analyze_fixture(&docx_buf.into_inner(), 65_536)
+            .expect_err("docx XML payload must be rejected");
+        assert_eq!(err.flag(), Some(StreamFlag::HtmlOrMarkup));
+
+        let mut mixed_zip_buf = std::io::Cursor::new(Vec::new());
+        {
+            let mut zw = zip::ZipWriter::new(&mut mixed_zip_buf);
+            let opts = SimpleFileOptions::default().compression_method(CompressionMethod::Deflated);
+            zw.start_file("README.md", opts)?;
+            zw.write_all(b"<html>readme metadata</html>")?;
+            zw.start_file("LICENSE", opts)?;
+            zw.write_all(b"license.example.test\n")?;
+            zw.start_file("domains.txt", opts)?;
+            zw.write_all(b"zip-txt.example.com\n")?;
+            zw.finish()?;
+        }
+        let ok = analyze_fixture(&mixed_zip_buf.into_inner(), 65_536)?;
+        assert_eq!(ok.members, [b"zip-txt.example.com\n".to_vec()]);
+
+        let mut docs_only_zip_buf = std::io::Cursor::new(Vec::new());
+        {
+            let mut zw = zip::ZipWriter::new(&mut docs_only_zip_buf);
+            let opts = SimpleFileOptions::default().compression_method(CompressionMethod::Deflated);
+            zw.start_file("usage", opts)?;
+            zw.write_all(b"usage.example.test\n")?;
+            zw.finish()?;
+        }
+        assert_eq!(
+            analyze_fixture(&docs_only_zip_buf.into_inner(), 65_536)
+                .expect_err("metadata-only zip must fail EmptyArchive")
+                .flag(),
+            Some(StreamFlag::EmptyArchive)
         );
         Ok(())
     }
