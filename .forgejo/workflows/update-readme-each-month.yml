@@ -1,0 +1,39 @@
+on:
+  schedule:
+    - cron: '0 1 15 * *'
+  workflow_dispatch:
+
+jobs:
+  update-last-update:
+    runs-on: 20
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+
+      - name: Set up git identity
+        run: |
+          git config user.name "README automation"
+          git config user.email "automation@example.invalid"
+
+      - name: Update Last Update date in README if needed
+        run: |
+          TODAY=$(date -u +'%Y-%m-%d')
+          CURRENT=$(awk '/^## Last Update$/ { getline; print; exit }' README.md)
+          if [ "$CURRENT" = "$TODAY" ]; then
+            exit 0
+          fi
+          awk -v today="$TODAY" '
+            /^## Last Update$/ { print; getline; print today; next }
+            { print }
+          ' README.md > README.tmp && mv README.tmp README.md
+
+      - name: Commit changes if needed
+        run: |
+          git add README.md
+          if git diff --cached --quiet -- README.md; then
+            exit 0
+          fi
+          TODAY=$(date -u +'%Y-%m-%d')
+          git commit -m "chore: monthly Last Update set to $TODAY" -- README.md
+          git push

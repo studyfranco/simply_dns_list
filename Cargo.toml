@@ -1,0 +1,58 @@
+[package]
+name = "simply_dns_list"
+version = "0.1.0"
+edition = "2024"
+
+[lints.rust]
+unsafe_code = "forbid"
+
+[lints.clippy]
+all = { level = "warn", priority = -2 }
+pedantic = { level = "warn", priority = -1 }
+
+[dependencies]
+axum = "0.8"
+tokio = { version = "1", features = ["full"] }
+sea-orm = { version = "2", default-features = false, features = ["sqlx-sqlite", "sqlx-postgres", "sqlx-mysql", "runtime-tokio-rustls", "macros", "with-uuid", "with-time", "schema-sync"] }
+sea-schema = { version = "0.18", default-features = false, features = ["discovery", "probe", "runtime-tokio-rustls", "sqlx-sqlite", "sqlx-postgres", "sqlx-mysql"] }
+ipnet = { version = "2", features = ["serde"] }
+reqwest = { version = "0.13", default-features = false, features = ["json", "rustls", "gzip", "deflate", "brotli", "zstd"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["raw_value"] }
+uuid = { version = "1", features = ["v4", "serde"] }
+time = { version = "0.3", features = ["serde", "formatting", "parsing", "macros"] }
+async-trait = "0.1"
+sha2 = "0.11"
+hmac = "0.13"
+tower-http = { version = "0.7", features = ["fs", "trace"] }
+hex = "0.4"
+rand = "0.10"
+thiserror = "2"
+dotenvy = "0.15"
+chacha20poly1305 = { version = "0.11", default-features = false, features = ["alloc", "getrandom"] }
+futures = "0.3"
+flate2 = "1"
+bzip2 = "0.6"
+zip = { version = "9", default-features = false, features = ["deflate"] }
+idna = "1"
+url = "2"
+tempfile = "3"
+psl = "2"
+icu_properties = "2"
+unicode-normalization = "0.1"
+percent-encoding = "2"
+
+[dev-dependencies]
+tower = { version = "0.5", features = ["util"] }
+tokio = { version = "1", features = ["full", "test-util"] }
+wiremock = "0.6"
+oxc_allocator = "0.158"
+oxc_parser = "0.158"
+oxc_span = "0.158"
+regex = "1"
+
+[patch.crates-io]
+# Keep the unused Arrow integration out of the lockfile when enabling with-time.
+sea-orm = { path = "vendor/sea-orm" }

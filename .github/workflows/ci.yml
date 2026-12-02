@@ -1,0 +1,74 @@
+name: CI
+
+on:
+  push:
+    branches: [ "master" ]
+  pull_request:
+    branches: [ "master" ]
+
+jobs:
+  test:
+    name: Test & Audit
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - name: Install cargo-audit
+        run: which cargo-audit || cargo install cargo-audit --locked
+
+      - name: Run pre-push checks and workspace tests
+        run: ./scripts/pre_push.sh --workspace --verbose
+
+  e2e:
+    name: Live browser and database parity
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:18@sha256:64c8b0d31e4ab6ea665e8426ea406a94bf52de3c05b3a4a8bf713704eefa9328
+        env:
+          POSTGRES_DB: dns_list_test
+          POSTGRES_USER: dns_list_test
+          POSTGRES_PASSWORD: synthetic-database-secret
+        ports:
+          - 5432/tcp
+        options: >-
+          --health-cmd "pg_isready -U dns_list_test -d dns_list_test"
+          --health-interval 5s --health-timeout 5s --health-retries 15
+      mysql:
+        image: mysql:8.4@sha256:8c233bad33d520a7aae1c1e619c3a9775f4a1ba2d463d692fada04ec7f40be00
+        env:
+          MYSQL_DATABASE: dns_list_test
+          MYSQL_USER: dns_list_test
+          MYSQL_PASSWORD: synthetic-database-secret
+          MYSQL_RANDOM_ROOT_PASSWORD: "yes"
+        ports:
+          - 3306/tcp
+        options: >-
+          --health-cmd "mysqladmin ping -h 127.0.0.1 --silent"
+          --health-interval 5s --health-timeout 5s --health-retries 20
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - name: Install cargo-audit
+        run: which cargo-audit || cargo install cargo-audit --locked
+      - name: Install Chrome
+        uses: browser-actions/setup-chrome@v2
+        id: chrome
+      - name: Run live E2E and database contracts
+        env:
+          CHROMIUM_BIN: ${{ steps.chrome.outputs.chrome-path }}
+          CHROMIUM_NO_SANDBOX: "1"
+          E2E_DATABASE_TEST_URLS: |
+            postgresql://dns_list_test:synthetic-database-secret@127.0.0.1:${{ job.services.postgres.ports[5432] }}/dns_list_test
+            mysql://dns_list_test:synthetic-database-secret@127.0.0.1:${{ job.services.mysql.ports[3306] }}/dns_list_test
+        run: ./scripts/test_e2e.sh

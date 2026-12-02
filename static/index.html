@@ -1,0 +1,1267 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Simply DNS List</title>
+  <link rel="icon" type="image/svg+xml" href="./favicon.svg">
+  <link rel="stylesheet" href="./style.css">
+</head>
+<body>
+  <div id="toast-container" class="toast-container"></div>
+
+  <!-- ═══════════════════════════════════════════════════ -->
+  <!-- Login Screen                                        -->
+  <!-- ═══════════════════════════════════════════════════ -->
+  <section id="login-screen" class="login-screen">
+    <div class="login-card">
+      <div class="logo">
+        <div class="logo-icon"></div>
+        <h1>Simply DNS List</h1>
+      </div>
+      <h2>DNS Blocklist Aggregator &amp; Feed Exporter</h2>
+      <p class="subtitle">
+        Sign in with a <code>CANONICAL_V1</code> API key and its HMAC-SHA256 signing secret.
+        Every request is signed locally in your browser — the secret is never transmitted.
+      </p>
+      <form id="login-form" class="login-form">
+        <div class="form-group">
+          <label for="login-api-key">API Key</label>
+          <input type="password" id="login-api-key" class="input-field" placeholder="Enter X-API-Key..." autocomplete="off" required>
+        </div>
+        <div class="form-group">
+          <label for="login-signing-secret">Signing Secret</label>
+          <input type="password" id="login-signing-secret" class="input-field" placeholder="Enter HMAC signing secret..." autocomplete="off" required>
+          <small class="field-hint">Signs <code>METHOD + TARGET + TIMESTAMP + BODY</code> via WebCrypto (with LAN HTTP fallback).</small>
+        </div>
+        <div class="form-group">
+          <label for="login-api-base">API Base Path Override</label>
+          <input type="text" id="login-api-base" class="input-field" placeholder="/api" autocomplete="off">
+          <small class="field-hint">
+            Leave blank unless a reverse proxy forwards a non-stripped prefix to the backend.
+            If a proxy strips <code>/dns_list/api/...</code> to <code>/api/...</code>, leave blank;
+            if it forwards <code>/dns_list/api/...</code> untouched, set <code>/dns_list/api</code>.
+          </small>
+        </div>
+        <button type="submit" class="btn btn-primary">Unlock Dashboard</button>
+      </form>
+      <div id="login-error" class="message error hidden"></div>
+    </div>
+  </section>
+
+  <!-- ═══════════════════════════════════════════════════ -->
+  <!-- Authenticated Dashboard                             -->
+  <!-- ═══════════════════════════════════════════════════ -->
+  <div id="dashboard-container" class="container hidden">
+    <div id="top-bar" class="top-bar">
+      <header class="header">
+        <div class="logo">
+          <div class="logo-icon"></div>
+          <h1>Simply DNS List</h1>
+        </div>
+        <div id="header-actions" class="header-actions">
+          <span id="identity-pill" class="identity-pill" title="Authenticated API key">
+            <span class="identity-pill-dot"></span>
+            <span id="identity-pill-tier">Daughter</span>
+            <span id="identity-pill-name" class="identity-pill-name"></span>
+          </span>
+          <button id="refresh-btn" type="button" class="btn btn-secondary btn-sm">Refresh</button>
+          <button id="logout-btn" type="button" class="btn btn-logout btn-sm">Logout</button>
+        </div>
+      </header>
+
+      <nav class="tab-nav" role="tablist">
+        <button type="button" class="tab-btn active" data-tab="groups" id="groups-tab-btn" role="tab" aria-selected="true">Source Groups</button>
+        <button type="button" class="tab-btn" data-tab="exclusions" id="exclusions-tab-btn" role="tab" aria-selected="false">Exclusions</button>
+        <button type="button" class="tab-btn" data-tab="endpoints" id="endpoints-tab-btn" role="tab" aria-selected="false">Export Endpoints</button>
+        <button type="button" class="tab-btn" data-tab="sync-logs" id="sync-logs-tab-btn" role="tab" aria-selected="false">Sync Logs</button>
+        <button type="button" class="tab-btn hidden" data-tab="keys" id="keys-tab-btn" role="tab" aria-selected="false">API Keys</button>
+        <button type="button" class="tab-btn hidden" data-tab="audit-logs" id="audit-tab-btn" role="tab" aria-selected="false">Audit Logs</button>
+      </nav>
+    </div>
+
+    <!-- ───────────────────────────────────────────────── -->
+    <!-- 1. TAB: Source Groups                             -->
+    <!-- ───────────────────────────────────────────────── -->
+    <main id="tab-groups" class="tab-panel active">
+      <section class="card">
+        <div class="list-header">
+          <div>
+            <h2>Source Groups</h2>
+            <p class="subtitle">Organize remote DNS blocklist feeds and manual domain lists with scheduled Last-Known-Good refresh cadences.</p>
+          </div>
+          <button type="button" id="btn-open-create-group" class="btn btn-primary">+ Create Group</button>
+        </div>
+
+        <div class="stat-strip">
+          <div class="stat-tile">
+            <span class="stat-label">Visible Groups</span>
+            <span id="stat-groups-count" class="stat-value">0</span>
+          </div>
+          <div class="stat-tile">
+            <span class="stat-label">Active / Total Sources</span>
+            <span id="stat-sources-count" class="stat-value">0 / 0</span>
+          </div>
+          <div class="stat-tile">
+            <span class="stat-label">Cached Exact Domains</span>
+            <span id="stat-exact-count" class="stat-value accent">0</span>
+          </div>
+          <div class="stat-tile">
+            <span class="stat-label">Cached Wildcards (*.)</span>
+            <span id="stat-wildcard-count" class="stat-value highlight">0</span>
+          </div>
+        </div>
+
+        <div class="table-container">
+          <table class="data-table">
+            <thead>
+              <tr>
+                <th>Group</th>
+                <th>Refresh Interval</th>
+                <th>Status</th>
+                <th>Exact Domains</th>
+                <th>Wildcards</th>
+                <th>Total</th>
+                <th>Sources</th>
+                <th>Last / Next Refresh</th>
+                <th class="row-actions">Actions</th>
+              </tr>
+            </thead>
+            <tbody id="groups-body">
+              <tr><td colspan="9" class="table-empty">Loading source groups...</td></tr>
+            </tbody>
+          </table>
+        </div>
+      </section>
+
+      <section id="selected-group-card" class="card hidden">
+        <div class="list-header">
+          <div>
+            <h2 id="selected-group-title">Sources in Group</h2>
+            <p id="selected-group-meta" class="subtitle"></p>
+          </div>
+          <div class="form-row-inline">
+            <button type="button" id="btn-refresh-selected-group" class="btn btn-secondary">Refresh Now</button>
+            <button type="button" id="btn-open-add-source" class="btn btn-primary">+ Add Source</button>
+          </div>
+        </div>
+
+        <div class="table-container">
+          <table class="data-table">
+            <thead>
+              <tr>
+                <th>Source Name</th>
+                <th>Kind</th>
+                <th>URL / Content Summary</th>
+                <th>Parser</th>
+                <th>Sync Status</th>
+                <th>Exact</th>
+                <th>Wildcard</th>
+                <th>Skipped</th>
+                <th>Last Synced</th>
+                <th class="row-actions">Actions</th>
+              </tr>
+            </thead>
+            <tbody id="sources-body">
+              <tr><td colspan="10" class="table-empty">Select a group above to inspect its sources.</td></tr>
+            </tbody>
+          </table>
+        </div>
+      </section>
+    </main>
+
+    <!-- ───────────────────────────────────────────────── -->
+    <!-- 2. TAB: Exclusions (Allowlists / Whitelists)      -->
+    <!-- ───────────────────────────────────────────────── -->
+    <main id="tab-exclusions" class="tab-panel">
+      <section class="card">
+        <div class="list-header">
+          <div>
+            <h2>Exclusion Lists (Allowlists)</h2>
+            <p class="subtitle">Define global or per-endpoint domain allowlists combining manual entries and optional remote allowlist feeds.</p>
+          </div>
+          <button type="button" id="btn-open-create-exclusion" class="btn btn-primary">+ Create Exclusion List</button>
+        </div>
+
+        <div class="table-container">
+          <table class="data-table">
+            <thead>
+              <tr>
+                <th>List Name</th>
+                <th>Application Scope</th>
+                <th>Remote Feed &amp; Cadence</th>
+                <th>Sync Status</th>
+                <th>Manual Entries</th>
+                <th>Total Cached</th>
+                <th>Last Synced</th>
+                <th class="row-actions">Actions</th>
+              </tr>
+            </thead>
+            <tbody id="exclusions-body">
+              <tr><td colspan="8" class="table-empty">Loading exclusion lists...</td></tr>
+            </tbody>
+          </table>
+        </div>
+      </section>
+
+      <section id="selected-exclusion-sources-card" class="card hidden">
+        <div class="list-header">
+          <div>
+            <h2 id="selected-exclusion-sources-title">Remote Allowlist Sources</h2>
+            <p id="selected-exclusion-sources-meta" class="subtitle"></p>
+          </div>
+          <div class="form-row-inline">
+            <button type="button" id="btn-refresh-selected-exclusion" class="btn btn-secondary">Refresh All</button>
+            <button type="button" id="btn-open-add-exclusion-source" class="btn btn-primary">+ Add Remote Source</button>
+          </div>
+        </div>
+
+        <div class="table-container">
+          <table class="data-table">
+            <thead>
+              <tr>
+                <th>Source Name</th>
+                <th>Parser</th>
+                <th>Auth Header</th>
+                <th>Sync Status</th>
+                <th>Cached</th>
+                <th>Last Synced</th>
+                <th class="row-actions">Actions</th>
+              </tr>
+            </thead>
+            <tbody id="exclusion-sources-body">
+              <tr><td colspan="7" class="table-empty">Select an exclusion list above to inspect its remote sources.</td></tr>
+            </tbody>
+          </table>
+        </div>
+      </section>
+
+      <section id="selected-exclusion-card" class="card hidden">
+        <div class="list-header">
+          <div>
+            <h2 id="selected-exclusion-title">Manual Exclusion Entries</h2>
+            <p id="selected-exclusion-meta" class="subtitle"></p>
+          </div>
+          <button type="button" id="btn-open-bulk-domains" class="btn btn-primary">+ Bulk Add Domains</button>
+        </div>
+
+        <div class="filters mb-4">
+          <input type="text" id="exclusion-entry-filter" class="input-field" placeholder="Filter entries by domain or comment (e.g. ads.example.com)...">
+          <span id="exclusion-entry-count" class="text-muted text-sm">0 entries</span>
+        </div>
+
+        <div class="table-container">
+          <table class="data-table">
+            <thead>
+              <tr>
+                <th>Domain</th>
+                <th>Subdomain Coverage</th>
+                <th>Comment</th>
+                <th>Added</th>
+                <th class="row-actions">Actions</th>
+              </tr>
+            </thead>
+            <tbody id="exclusion-entries-body">
+              <tr><td colspan="5" class="table-empty">Select an exclusion list above to inspect its manual entries.</td></tr>
+            </tbody>
+          </table>
+        </div>
+      </section>
+    </main>
+
+    <!-- ───────────────────────────────────────────────── -->
+    <!-- 3. TAB: Export Endpoints                          -->
+    <!-- ───────────────────────────────────────────────── -->
+    <main id="tab-endpoints" class="tab-panel">
+      <section class="card">
+        <div class="list-header">
+          <div>
+            <h2>Export Endpoints</h2>
+            <p class="subtitle">Expose deduplicated, exclusion-filtered DNS blocklists over tokenized URLs in 11 DNS and proxy formats.</p>
+          </div>
+          <button type="button" id="btn-open-create-endpoint" class="btn btn-primary">+ New Export Endpoint</button>
+        </div>
+
+        <div class="callout-banner">
+          <div>
+            <strong>OPNsense, Control D &amp; Squid Tip:</strong> Select <code>onlydomains</code>
+            (<code>/feed/v1/{token}/onlydomains/list.txt</code>) for Unbound DNSBL, or <code>wildcard</code>
+            (<code>/feed/v1/{token}/wildcard/list.txt</code>) for wildcard syntax. Both also expose
+            <strong>Cas B</strong> companion allowlists (<code>exceptions.txt</code>) and <strong>Cas C</strong>
+            self-contained feeds (<code>?mode=standalone</code>). Use
+            <code>controld/list.json</code> for Control D, <code>squid/list.acl</code> or
+            <code>squiddot/list.acl</code> for Squid, and <code>squidguard/list.tar.gz</code> for SquidGuard
+            (archive categories reflect linked banlist <code>ListSource</code> names).
+          </div>
+        </div>
+
+        <div class="table-container">
+          <table class="data-table">
+            <thead>
+              <tr>
+                <th>Endpoint &amp; Attached Lists</th>
+                <th>Options &amp; Owner</th>
+                <th>Compiled Stats</th>
+                <th>Format Selector &amp; Feed URL</th>
+                <th>Bound IPs</th>
+                <th class="row-actions">Actions</th>
+              </tr>
+            </thead>
+            <tbody id="endpoints-body">
+              <tr><td colspan="6" class="table-empty">Loading export endpoints...</td></tr>
+            </tbody>
+          </table>
+        </div>
+      </section>
+    </main>
+
+    <!-- ───────────────────────────────────────────────── -->
+    <!-- 4. TAB: Sync Logs                                 -->
+    <!-- ───────────────────────────────────────────────── -->
+    <main id="tab-sync-logs" class="tab-panel">
+      <section class="card">
+        <div class="list-header">
+          <div>
+            <h2>Sync Logs</h2>
+            <p class="subtitle">Execution telemetry for scheduled and manual source group and remote allowlist refreshes.</p>
+          </div>
+        </div>
+
+        <div class="filters mb-4">
+          <select id="sync-group-filter" class="select-field">
+            <option value="">All Visible Source Groups</option>
+          </select>
+          <select id="sync-status-filter" class="select-field">
+            <option value="">All Statuses</option>
+            <option value="SUCCESS">SUCCESS</option>
+            <option value="DEGRADED">DEGRADED</option>
+            <option value="FAILED">FAILED</option>
+            <option value="NOT_MODIFIED">NOT_MODIFIED</option>
+          </select>
+          <select id="sync-trigger-filter" class="select-field">
+            <option value="">All Triggers</option>
+            <option value="SCHEDULER">SCHEDULER</option>
+            <option value="MANUAL">MANUAL</option>
+            <option value="EXCLUSION_SYNC">EXCLUSION_SYNC</option>
+          </select>
+          <button type="button" id="sync-refresh-btn" class="btn btn-primary btn-sm">Refresh</button>
+          <button type="button" id="sync-clear-btn" class="btn btn-secondary btn-sm">Clear</button>
+        </div>
+
+        <div class="table-container">
+          <table class="data-table">
+            <thead>
+              <tr>
+                <th>Timestamp</th>
+                <th>Target (Group / Source)</th>
+                <th>Trigger</th>
+                <th>Format</th>
+                <th>Exact Domains</th>
+                <th>Wildcard Domains</th>
+                <th>Total</th>
+                <th>Skipped</th>
+                <th>Duration</th>
+                <th>Status</th>
+                <th>Error</th>
+              </tr>
+            </thead>
+            <tbody id="sync-logs-body">
+              <tr><td colspan="11" class="table-empty">Loading sync logs...</td></tr>
+            </tbody>
+          </table>
+        </div>
+
+        <div class="pagination">
+          <button type="button" id="sync-btn-prev" class="btn btn-icon" disabled>&laquo; Prev</button>
+          <span id="sync-page-indicator" class="page-indicator">Page 1</span>
+          <button type="button" id="sync-btn-next" class="btn btn-icon" disabled>Next &raquo;</button>
+        </div>
+        <div id="sync-logs-error" class="message error hidden"></div>
+      </section>
+    </main>
+
+    <!-- ───────────────────────────────────────────────── -->
+    <!-- 5. TAB: API Keys (Master-only)                    -->
+    <!-- ───────────────────────────────────────────────── -->
+    <main id="tab-keys" class="tab-panel">
+      <section class="card">
+        <div class="list-header">
+          <div>
+            <h2>API Keys &amp; Group Permissions</h2>
+            <p class="subtitle">Manage Daughter API keys, IP/CIDR ACLs, and per-group source management &amp; export permissions.</p>
+          </div>
+          <button type="button" id="btn-open-create-key" class="btn btn-primary">+ Create API Key</button>
+        </div>
+
+        <div class="table-container">
+          <table class="data-table">
+            <thead>
+              <tr>
+                <th>Name</th>
+                <th>Prefix</th>
+                <th>Status</th>
+                <th>Global Rights</th>
+                <th>List Group Permissions</th>
+                <th>Endpoints</th>
+                <th>Bound IPs</th>
+                <th class="row-actions">Actions</th>
+              </tr>
+            </thead>
+            <tbody id="keys-body">
+              <tr><td colspan="8" class="table-empty">Loading API keys...</td></tr>
+            </tbody>
+          </table>
+        </div>
+      </section>
+
+      <section id="settings-card" class="card">
+        <h2>Runtime Configuration &amp; System Counters</h2>
+        <p class="subtitle">Effective daemon parameters and live cache telemetry (Master keys only).</p>
+        <div id="settings-grid" class="kv-grid">
+          <div class="text-muted text-sm">Loading runtime settings...</div>
+        </div>
+      </section>
+    </main>
+
+    <!-- ───────────────────────────────────────────────── -->
+    <!-- 6. TAB: Audit Logs (Master-only, 6/6 Parity)      -->
+    <!-- ───────────────────────────────────────────────── -->
+    <main id="tab-audit-logs" class="tab-panel">
+      <section class="card">
+        <div class="list-header">
+          <div>
+            <h2>Audit Logs</h2>
+            <p class="subtitle">Immutable security trail of administrative mutations across groups, sources, exclusions, endpoints, and keys.</p>
+          </div>
+        </div>
+
+        <div class="filters mb-4">
+          <input type="text" id="audit-key-filter" class="input-field" placeholder="API Key (name, prefix, UUID)...">
+          <input type="text" id="audit-action-filter" class="input-field font-mono" list="audit-action-options" placeholder="Exact action code...">
+          <input type="text" id="audit-target-filter" class="input-field font-mono" placeholder="Target resource...">
+          <input type="text" id="audit-ip-filter" class="input-field font-mono" placeholder="Client IP..." aria-label="Client IP">
+          <input type="datetime-local" id="audit-from-filter" class="input-field" title="From (inclusive >=)">
+          <input type="datetime-local" id="audit-until-filter" class="input-field" title="Until (inclusive <=)">
+          <button type="button" id="audit-search-btn" class="btn btn-primary btn-sm" title="Apply filters">Search</button>
+          <button type="button" id="audit-clear-btn" class="btn btn-secondary btn-sm">Clear</button>
+        </div>
+
+        <div class="table-container">
+          <table class="data-table data-table-fixed">
+            <colgroup>
+              <col class="audit-column-1">
+              <col class="audit-column-2">
+              <col class="audit-column-3">
+              <col class="audit-column-4">
+              <col class="audit-column-5">
+              <col class="audit-column-6">
+            </colgroup>
+            <thead>
+              <tr>
+                <th>Timestamp</th>
+                <th>API Key</th>
+                <th>Client IP</th>
+                <th>Action</th>
+                <th>Target</th>
+                <th>Details</th>
+              </tr>
+            </thead>
+            <tbody id="audit-logs-body">
+              <tr><td colspan="6" class="table-empty">Loading audit logs...</td></tr>
+            </tbody>
+          </table>
+        </div>
+
+        <div class="pagination">
+          <button type="button" id="audit-btn-prev" class="btn btn-icon" disabled>&laquo; Prev</button>
+          <span id="audit-page-indicator" class="page-indicator">Page 1</span>
+          <button type="button" id="audit-btn-next" class="btn btn-icon" disabled>Next &raquo;</button>
+        </div>
+        <div id="audit-error" class="message error hidden"></div>
+      </section>
+    </main>
+  </div>
+
+  <datalist id="audit-action-options">
+    <option value="GROUP_CREATE"></option>
+    <option value="GROUP_UPDATE"></option>
+    <option value="GROUP_DELETE"></option>
+    <option value="GROUP_REFRESH"></option>
+    <option value="SOURCE_CREATE"></option>
+    <option value="SOURCE_UPDATE"></option>
+    <option value="SOURCE_DELETE"></option>
+    <option value="SOURCE_REFRESH"></option>
+    <option value="EXCLUSION_CREATE"></option>
+    <option value="EXCLUSION_UPDATE"></option>
+    <option value="EXCLUSION_DELETE"></option>
+    <option value="EXCLUSION_REFRESH"></option>
+    <option value="EXCLUSION_ENTRIES_ADD"></option>
+    <option value="EXCLUSION_ENTRY_DELETE"></option>
+    <option value="ENDPOINT_CREATE"></option>
+    <option value="ENDPOINT_UPDATE"></option>
+    <option value="ENDPOINT_DELETE"></option>
+    <option value="ENDPOINT_ROTATE"></option>
+    <option value="ENDPOINT_OWNER_REASSIGN"></option>
+    <option value="KEY_CREATE"></option>
+    <option value="KEY_UPDATE"></option>
+    <option value="KEY_DELETE"></option>
+    <option value="KEY_ROTATE"></option>
+    <option value="KEY_SECRET_ROTATE"></option>
+    <option value="KEY_SECRET_VIEW"></option>
+    <option value="KEY_PERMISSION_GRANT"></option>
+    <option value="KEY_PERMISSION_REVOKE"></option>
+  </datalist>
+
+  <!-- ═══════════════════════════════════════════════════ -->
+  <!-- Modal 1: Create / Edit Source Group                 -->
+  <!-- ═══════════════════════════════════════════════════ -->
+  <div id="group-modal" class="modal-overlay hidden" role="dialog" aria-modal="true" aria-labelledby="group-modal-title">
+    <div class="modal-card modal-card-form">
+      <div class="modal-header">
+        <h3 id="group-modal-title">Create Source Group</h3>
+        <button type="button" id="group-modal-close" class="btn-modal-close" aria-label="Close">&times;</button>
+      </div>
+      <p class="subtitle">Configure a logical DNS blocklist category and its scheduled upstream refresh cadence.</p>
+      <form id="group-form">
+        <input type="hidden" id="gm-id">
+        <div class="form-grid">
+          <div class="form-group">
+            <label for="gm-name">Group Name <span class="required-marker">*</span></label>
+            <input type="text" id="gm-name" class="input-field" placeholder="e.g. Malware &amp; Phishing" required>
+          </div>
+          <div class="form-group">
+            <label for="gm-description">Description</label>
+            <input type="text" id="gm-description" class="input-field" placeholder="Curated threat &amp; telemetry feeds">
+          </div>
+        </div>
+
+        <div class="form-grid">
+          <div class="form-group">
+            <label for="gm-interval-preset">Refresh Interval Preset</label>
+            <select id="gm-interval-preset" class="select-field">
+              <option value="900">15m (900s)</option>
+              <option value="3600" selected>1h (3600s)</option>
+              <option value="14400">4h (14400s)</option>
+              <option value="43200">12h (43200s)</option>
+              <option value="86400">24h (86400s)</option>
+              <option value="custom">Custom seconds...</option>
+            </select>
+          </div>
+          <div class="form-group">
+            <label for="gm-interval-seconds">Refresh Interval (seconds, &gt;= 60) <span class="required-marker">*</span></label>
+            <input type="number" id="gm-interval-seconds" class="input-field font-mono" min="60" value="3600" required>
+          </div>
+        </div>
+
+        <div class="form-group">
+          <label class="checkbox-label">
+            <input type="checkbox" id="gm-active" checked>
+            <span>Group is active (included in scheduled syncs &amp; linked export endpoints)</span>
+          </label>
+        </div>
+
+        <div class="form-actions">
+          <button type="submit" id="gm-submit-btn" class="btn btn-primary">Create Group</button>
+          <button type="button" id="gm-cancel-btn" class="btn btn-cancel">Cancel</button>
+        </div>
+        <div id="gm-error" class="message error hidden"></div>
+      </form>
+    </div>
+  </div>
+
+  <!-- ═══════════════════════════════════════════════════ -->
+  <!-- Modal 2: Add / Edit Source + Dry-Run Test URL       -->
+  <!-- ═══════════════════════════════════════════════════ -->
+  <div id="source-modal" class="modal-overlay hidden" role="dialog" aria-modal="true" aria-labelledby="source-modal-title">
+    <div class="modal-card modal-card-form">
+      <div class="modal-header">
+        <h3 id="source-modal-title">Add Source</h3>
+        <button type="button" id="source-modal-close" class="btn-modal-close" aria-label="Close">&times;</button>
+      </div>
+      <p class="subtitle">Add a remote HTTP/HTTPS feed (plain or compressed <code>.gz</code>/<code>.bz2</code>/<code>.zip</code>) or paste manual domains. Use <strong>Test URL / Parse</strong> to inspect extraction before saving.</p>
+      <form id="source-form">
+        <input type="hidden" id="sm-group-id">
+        <input type="hidden" id="sm-source-id">
+
+        <div class="form-grid">
+          <div class="form-group">
+            <label for="sm-name">Source Name <span class="required-marker">*</span></label>
+            <input type="text" id="sm-name" class="input-field" placeholder="e.g. Example Threat Feed" required>
+          </div>
+          <div class="form-group">
+            <label for="sm-kind">Source Kind</label>
+            <select id="sm-kind" class="select-field">
+              <option value="REMOTE_URL">REMOTE_URL (HTTP / HTTPS Feed)</option>
+              <option value="MANUAL">MANUAL (Inline Domain Paste)</option>
+            </select>
+          </div>
+        </div>
+
+        <div id="sm-url-group" class="form-group">
+          <label for="sm-url">Remote Feed URL <span class="required-marker">*</span></label>
+          <input type="url" id="sm-url" class="input-field font-mono" placeholder="https://feeds.example.org/blocklist.txt">
+          <small class="field-hint">Validated against SSRF protections. Supports plain text, Adblock, hosts, dnsmasq, RPZ, Unbound, CSV, JSON/JSONL, Control D Folder JSON, and gzip/bzip2/zip archives.</small>
+        </div>
+
+        <div id="sm-manual-group" class="form-group hidden">
+          <label for="sm-manual-content">Manual Domains / Filter Lines <span class="required-marker">*</span></label>
+          <textarea id="sm-manual-content" class="textarea-field" placeholder="ads.example.com&#10;*.tracker.example.net&#10;||telemetry.example.org^"></textarea>
+          <small class="field-hint">Paste one domain or rule per line (<code>ads.example.com</code>, <code>*.ads.example.com</code>, <code>||ads.example.com^</code>, <code>0.0.0.0 ads.example.com</code>), or Control D Folder JSON.</small>
+        </div>
+
+        <div class="form-grid">
+          <div class="form-group">
+            <label for="sm-parser-mode">Parser Mode</label>
+            <select id="sm-parser-mode" class="select-field font-mono">
+              <option value="AUTO">AUTO (Automatic Detection)</option>
+              <option value="DOMAINS">DOMAINS (Bare Exact Domains)</option>
+              <option value="WILDCARD">WILDCARD (*.ads.example.com)</option>
+              <option value="ADBLOCK">ADBLOCK (||ads.example.com^)</option>
+              <option value="HOSTS">HOSTS (0.0.0.0 ads.example.com)</option>
+              <option value="DNSMASQ">DNSMASQ (local=/ads.example.com/)</option>
+              <option value="RPZ">RPZ (BIND Response Policy Zone)</option>
+              <option value="UNBOUND">UNBOUND (local-zone always_nxdomain)</option>
+              <option value="URLS">URLS (URL / Defanged URL Feed)</option>
+              <option value="CSV">CSV (Header / Column CSV)</option>
+              <option value="JSON">JSON / JSONL</option>
+              <option value="CONTROLD">CONTROLD (Control D Folder JSON)</option>
+            </select>
+          </div>
+          <div id="sm-ua-group" class="form-group">
+            <label for="sm-user-agent">Custom User-Agent (optional)</label>
+            <input type="text" id="sm-user-agent" class="input-field font-mono" placeholder="simply_dns_list/0.1">
+          </div>
+        </div>
+
+        <div class="form-group">
+          <label for="sm-parser-config">Parser Config JSON (optional)</label>
+          <input type="text" id="sm-parser-config" class="input-field font-mono" placeholder='{"column":"domain"}'>
+          <small class="field-hint">Optional JSON object for parser settings such as CSV column or JSON field selection.</small>
+        </div>
+
+        <div id="sm-headers-group" class="form-group">
+          <label for="sm-headers">Outbound Headers (optional JSON object)</label>
+          <input type="password" id="sm-headers" class="input-field font-mono" autocomplete="off" placeholder="{}">
+          <small class="field-hint">Leave blank to keep saved headers. Enter {} to clear them.</small>
+        </div>
+        <div id="sm-clear-ua-group" class="form-group hidden">
+          <label class="checkbox-label">
+            <input type="checkbox" id="sm-clear-ua">
+            <span>Clear saved User-Agent</span>
+          </label>
+        </div>
+
+        <div class="form-group">
+          <label class="checkbox-label">
+            <input type="checkbox" id="sm-active" checked>
+            <span>Source is active</span>
+          </label>
+        </div>
+
+        <div id="sm-test-panel" class="test-fetch-panel hidden">
+          <div class="list-header">
+            <h3>Dry-Run Test Result (Unsaved)</h3>
+            <select id="sm-test-view-mode" class="select-field feed-format-select">
+              <option value="both">Side-by-Side Samples</option>
+              <option value="exact">Exact Sample Only</option>
+              <option value="wildcard">Wildcard Sample Only</option>
+            </select>
+          </div>
+
+          <div class="stat-strip">
+            <div class="stat-tile">
+              <span class="stat-label">HTTP Status</span>
+              <span id="sm-test-http" class="stat-value">—</span>
+            </div>
+            <div class="stat-tile">
+              <span class="stat-label">Detected Format</span>
+              <span id="sm-test-format" class="stat-value highlight">—</span>
+            </div>
+            <div class="stat-tile">
+              <span class="stat-label">Exact Domains</span>
+              <span id="sm-test-exact" class="stat-value accent">0</span>
+            </div>
+            <div class="stat-tile">
+              <span class="stat-label">Wildcards (*.)</span>
+              <span id="sm-test-wildcard" class="stat-value highlight">0</span>
+            </div>
+            <div class="stat-tile">
+              <span class="stat-label">Skipped Lines</span>
+              <span id="sm-test-skipped" class="stat-value">0</span>
+            </div>
+            <div class="stat-tile">
+              <span class="stat-label">Duration</span>
+              <span id="sm-test-duration" class="stat-value">0 ms</span>
+            </div>
+          </div>
+
+          <dl id="sm-test-breakdown" class="stat-strip hidden" aria-label="Skip breakdown">
+            <div class="stat-tile"><dt class="stat-label">IP Literals</dt><dd id="sm-skip-ip" class="stat-value">0</dd></div>
+            <div class="stat-tile"><dt class="stat-label">Reserved Local</dt><dd id="sm-skip-local" class="stat-value">0</dd></div>
+            <div class="stat-tile"><dt class="stat-label">Scoped Adblock</dt><dd id="sm-skip-adblock" class="stat-value">0</dd></div>
+            <div class="stat-tile"><dt class="stat-label">Inactive or Non-block Control D</dt><dd id="sm-skip-controld" class="stat-value">0</dd></div>
+            <div class="stat-tile"><dt class="stat-label">Malformed</dt><dd id="sm-skip-malformed" class="stat-value">0</dd></div>
+            <div class="stat-tile"><dt class="stat-label">Protected Public Suffixes</dt><dd id="sm-skip-suffix" class="stat-value">0</dd></div>
+            <div class="stat-tile"><dt class="stat-label">Duplicates</dt><dd id="sm-skip-duplicates" class="stat-value">0</dd></div>
+          </dl>
+
+          <div id="sm-test-error" class="message error hidden"></div>
+
+          <div class="sample-columns">
+            <div id="sm-exact-box" class="sample-box">
+              <div class="sample-box-header">
+                <span>Exact Sample</span>
+                <span id="sm-exact-sample-count">0 shown</span>
+              </div>
+              <ul id="sm-exact-sample-list" class="sample-list"></ul>
+            </div>
+            <div id="sm-wildcard-box" class="sample-box">
+              <div class="sample-box-header">
+                <span>Wildcard Sample (*.)</span>
+                <span id="sm-wildcard-sample-count">0 shown</span>
+              </div>
+              <ul id="sm-wildcard-sample-list" class="sample-list"></ul>
+            </div>
+          </div>
+        </div>
+
+        <div class="form-actions">
+          <button type="submit" id="sm-submit-btn" class="btn btn-primary">Save Source</button>
+          <button type="button" id="btn-source-test-fetch" class="btn btn-highlight">Test URL</button>
+          <button type="button" id="sm-cancel-btn" class="btn btn-cancel">Cancel</button>
+        </div>
+        <div id="sm-error" class="message error hidden"></div>
+      </form>
+    </div>
+  </div>
+
+  <!-- ═══════════════════════════════════════════════════ -->
+  <!-- Modal 3: Create / Edit Exclusion List               -->
+  <!-- ═══════════════════════════════════════════════════ -->
+  <div id="exclusion-modal" class="modal-overlay hidden" role="dialog" aria-modal="true" aria-labelledby="exclusion-modal-title">
+    <div class="modal-card modal-card-form">
+      <div class="modal-header">
+        <h3 id="exclusion-modal-title">Create Exclusion List</h3>
+        <button type="button" id="exclusion-modal-close" class="btn-modal-close" aria-label="Close">&times;</button>
+      </div>
+      <p class="subtitle">Allowlisted domains override matching blocklist rules. Global lists protect every export endpoint automatically.</p>
+      <form id="exclusion-form">
+        <input type="hidden" id="xm-id">
+        <div class="form-grid">
+          <div class="form-group">
+            <label for="xm-name">Exclusion List Name <span class="required-marker">*</span></label>
+            <input type="text" id="xm-name" class="input-field" placeholder="e.g. Core Infrastructure Allowlist" required>
+          </div>
+          <div class="form-group">
+            <label for="xm-description">Description</label>
+            <input type="text" id="xm-description" class="input-field" placeholder="Critical domains never blocked">
+          </div>
+        </div>
+
+        <div class="form-group">
+          <label class="checkbox-label">
+            <input type="checkbox" id="xm-global">
+            <span><strong>Global Exclusion List</strong> — apply automatically to all Export Endpoints (leave unchecked to link selectively per endpoint)</span>
+          </label>
+        </div>
+
+        <div class="form-grid">
+          <div class="form-group">
+            <label for="xm-url">Remote Allowlist URL (optional)</label>
+            <input type="url" id="xm-url" class="input-field font-mono" placeholder="https://feeds.example.org/allowlist.txt">
+            <small class="field-hint">Optional remote allowlist feed merged alongside manual entries.</small>
+            <label id="xm-clear-url-group" class="checkbox-label hidden">
+            <input type="checkbox" id="xm-clear-url">
+            <span>Clear saved remote URL</span>
+          </label>
+        </div>
+          <div class="form-group">
+            <label for="xm-interval-preset">Remote Refresh Cadence</label>
+            <div class="form-row-inline">
+              <select id="xm-interval-preset" class="select-field interval-preset">
+                <option value="900">15m</option>
+                <option value="3600" selected>1h</option>
+                <option value="14400">4h</option>
+                <option value="43200">12h</option>
+                <option value="86400">24h</option>
+                <option value="custom">Custom</option>
+              </select>
+              <input type="number" id="xm-interval-seconds" class="input-field font-mono interval-seconds" min="60" value="3600" placeholder="3600">
+            </div>
+          </div>
+        </div>
+
+        <div id="xm-test-panel" class="test-fetch-panel hidden">
+          <div id="xm-test-summary" class="text-sm font-mono"></div>
+          <div id="xm-test-error" class="message error hidden"></div>
+          <div class="sample-box mt-2">
+            <div class="sample-box-header"><span>Allowlist Preview Sample</span></div>
+            <ul id="xm-test-sample-list" class="sample-list"></ul>
+          </div>
+        </div>
+
+        <div class="form-actions">
+          <button type="submit" id="xm-submit-btn" class="btn btn-primary">Create Exclusion List</button>
+          <button type="button" id="btn-exclusion-test-url" class="btn btn-highlight">Test URL</button>
+          <button type="button" id="xm-cancel-btn" class="btn btn-cancel">Cancel</button>
+        </div>
+        <div id="xm-error" class="message error hidden"></div>
+      </form>
+    </div>
+  </div>
+
+  <!-- ═══════════════════════════════════════════════════ -->
+  <!-- Modal 3b: Add / Edit Remote Exclusion Source        -->
+  <!-- ═══════════════════════════════════════════════════ -->
+  <div id="exclusion-source-modal" class="modal-overlay hidden" role="dialog" aria-modal="true" aria-labelledby="exclusion-source-modal-title">
+    <div class="modal-card modal-card-form">
+      <div class="modal-header">
+        <h3 id="exclusion-source-modal-title">Add Remote Exclusion Source</h3>
+        <button type="button" id="exclusion-source-modal-close" class="btn-modal-close" aria-label="Close">&times;</button>
+      </div>
+      <p class="subtitle">Attach a remote HTTP/HTTPS allowlist feed to this exclusion group. URLs and auth headers are sealed at rest.</p>
+      <form id="exclusion-source-form">
+        <input type="hidden" id="xsm-id">
+        <input type="hidden" id="xsm-group-id">
+        <div class="form-grid">
+          <div class="form-group">
+            <label for="xsm-name">Source Name <span class="required-marker">*</span></label>
+            <input type="text" id="xsm-name" class="input-field" placeholder="e.g. Corporate SaaS Allowlist" required>
+          </div>
+          <div class="form-group">
+            <label for="xsm-parser-mode">Parser Mode</label>
+            <select id="xsm-parser-mode" class="select-field font-mono">
+              <option value="AUTO">AUTO (Automatic Detection)</option>
+              <option value="DOMAINS">DOMAINS (Bare Exact Domains)</option>
+              <option value="WILDCARD">WILDCARD (*.example.com)</option>
+              <option value="ADBLOCK">ADBLOCK (||example.com^)</option>
+              <option value="HOSTS">HOSTS (0.0.0.0 example.com)</option>
+              <option value="DNSMASQ">DNSMASQ (local=/example.com/)</option>
+              <option value="RPZ">RPZ (BIND Response Policy Zone)</option>
+              <option value="UNBOUND">UNBOUND (local-zone)</option>
+              <option value="URLS">URLS (URL / Defanged URL Feed)</option>
+              <option value="CSV">CSV (Header / Column CSV)</option>
+              <option value="JSON">JSON / JSONL</option>
+              <option value="CONTROLD">CONTROLD (Control D Folder JSON)</option>
+            </select>
+          </div>
+        </div>
+
+        <div class="form-group">
+          <label for="xsm-url">Remote Allowlist URL <span class="required-marker">*</span></label>
+          <input type="url" id="xsm-url" class="input-field font-mono" placeholder="https://feeds.example.org/allowlist.txt">
+          <small class="field-hint">HTTPS recommended. When editing, leave blank to keep the configured URL.</small>
+        </div>
+
+        <div class="form-grid">
+          <div class="form-group">
+            <label for="xsm-auth-header-name">Auth Header Name (optional)</label>
+            <input type="text" id="xsm-auth-header-name" class="input-field font-mono" placeholder="e.g. Authorization or X-API-Key">
+          </div>
+          <div class="form-group">
+            <label for="xsm-auth-header-value">Auth Header Value (write-only)</label>
+            <input type="password" id="xsm-auth-header-value" class="input-field font-mono" placeholder="Bearer ..." autocomplete="off">
+            <label id="xsm-clear-auth-group" class="checkbox-label hidden">
+              <input type="checkbox" id="xsm-clear-auth">
+              <span>Clear saved auth header</span>
+            </label>
+          </div>
+        </div>
+
+        <div class="form-group">
+          <label for="xsm-parser-config">Parser Config JSON (optional)</label>
+          <input type="text" id="xsm-parser-config" class="input-field font-mono" placeholder='{"column":"domain"}'>
+        </div>
+
+        <div class="form-grid">
+          <div class="form-group">
+            <label class="checkbox-label">
+              <input type="checkbox" id="xsm-active" checked>
+              <span><strong>Active</strong> — include in group refreshes &amp; compiled allowlist</span>
+            </label>
+          </div>
+          <div class="form-group">
+            <label class="checkbox-label">
+              <input type="checkbox" id="xsm-allow-empty">
+              <span><strong>Allow empty</strong> — accept 0 valid domains on refresh</span>
+            </label>
+          </div>
+        </div>
+
+        <div class="form-actions">
+          <button type="submit" id="xsm-submit-btn" class="btn btn-primary">Add Remote Source</button>
+          <button type="button" id="xsm-cancel-btn" class="btn btn-cancel">Cancel</button>
+        </div>
+        <div id="xsm-error" class="message error hidden"></div>
+      </form>
+    </div>
+  </div>
+
+  <!-- ═══════════════════════════════════════════════════ -->
+  <!-- Modal 4: Bulk Add Exclusion Domains                 -->
+  <!-- ═══════════════════════════════════════════════════ -->
+  <div id="bulk-domains-modal" class="modal-overlay hidden" role="dialog" aria-modal="true" aria-labelledby="bulk-domains-modal-title">
+    <div class="modal-card modal-card-form">
+      <div class="modal-header">
+        <h3 id="bulk-domains-modal-title">Add / Bulk Paste Domains</h3>
+        <button type="button" id="bulk-domains-modal-close" class="btn-modal-close" aria-label="Close">&times;</button>
+      </div>
+      <p class="subtitle">Paste newline, comma, or whitespace-separated domains to allowlist.</p>
+      <form id="bulk-domains-form">
+        <input type="hidden" id="bdm-exclusion-id">
+        <div class="form-group">
+          <label for="bdm-domains">Domains <span class="required-marker">*</span></label>
+          <textarea id="bdm-domains" class="textarea-field" placeholder="ads.example.com&#10;cdn.example.org, portal.example.net" required></textarea>
+          <small class="field-hint">IDNA/Punycode normalized automatically; duplicates are skipped cleanly.</small>
+        </div>
+
+        <div class="form-group">
+          <label class="checkbox-label">
+            <input type="checkbox" id="bdm-match-subdomains" checked>
+            <span><strong>Match subdomains</strong> (<code>match_subdomains</code> — excludes both <code>example.com</code> and <code>*.example.com</code>)</span>
+          </label>
+        </div>
+
+        <div class="form-group">
+          <label for="bdm-comment">Comment (optional)</label>
+          <input type="text" id="bdm-comment" class="input-field" placeholder="Required for internal service probes">
+        </div>
+
+        <div class="form-actions">
+          <button type="submit" id="bdm-submit-btn" class="btn btn-primary">Add Domains</button>
+          <button type="button" id="bdm-cancel-btn" class="btn btn-cancel">Cancel</button>
+        </div>
+        <div id="bdm-error" class="message error hidden"></div>
+      </form>
+    </div>
+  </div>
+
+  <!-- ═══════════════════════════════════════════════════ -->
+  <!-- Modal 5: New / Edit Export Endpoint                 -->
+  <!-- ═══════════════════════════════════════════════════ -->
+  <div id="endpoint-modal" class="modal-overlay hidden" role="dialog" aria-modal="true" aria-labelledby="endpoint-modal-title">
+    <div class="modal-card modal-card-form">
+      <div class="modal-header">
+        <h3 id="endpoint-modal-title">New Export Endpoint</h3>
+        <button type="button" id="endpoint-modal-close" class="btn-modal-close" aria-label="Close">&times;</button>
+      </div>
+      <p class="subtitle">Select source groups, exclusion allowlists, default DNS output syntax, and optional client IP/CIDR restrictions.</p>
+      <form id="endpoint-form">
+        <input type="hidden" id="epm-id">
+        <div class="form-grid">
+          <div class="form-group">
+            <label for="epm-name">Endpoint Name <span class="required-marker">*</span></label>
+            <input type="text" id="epm-name" class="input-field" placeholder="e.g. opnsense-unbound-main" required>
+          </div>
+          <div class="form-group">
+            <label for="epm-description">Description</label>
+            <input type="text" id="epm-description" class="input-field" placeholder="Primary DNSBL feed for gateway resolver">
+          </div>
+        </div>
+
+        <div class="form-grid">
+          <div class="form-group">
+            <label for="epm-default-format">Default Format</label>
+            <select id="epm-default-format" class="select-field font-mono">
+              <option value="onlydomains">onlydomains — Bare Domains (OPNsense Unbound DNSBL)</option>
+              <option value="wildcard">wildcard — *.ads.example.com</option>
+              <option value="adblock">adblock — AdGuard / ABP (||ads.example.com^)</option>
+              <option value="dnsmasq">dnsmasq — local=/ads.example.com/</option>
+              <option value="rpz">rpz — BIND RPZ (CNAME .)</option>
+              <option value="hosts">hosts — 0.0.0.0 ads.example.com</option>
+              <option value="unbound">unbound — local-zone always_nxdomain</option>
+              <option value="controld">controld — Control D Folder JSON (.json)</option>
+              <option value="squid">squid — OPNsense Squid ACL (.acl)</option>
+              <option value="squiddot">squiddot — Squid leading-dot ACL (.acl)</option>
+              <option value="squidguard">squidguard — SquidGuard category archive (.tar.gz)</option>
+            </select>
+            <small class="field-hint"><code>onlydomains</code> &amp; <code>wildcard</code> also expose <code>exceptions.txt</code> (Cas B) and <code>?mode=standalone</code> (Cas C). <code>SquidGuard</code> archive categories reflect linked banlist (<code>ListSource</code>) names.</small>
+          </div>
+          <div class="form-group">
+            <label for="epm-bound-ips">Bound IPs / CIDRs (optional)</label>
+            <input type="text" id="epm-bound-ips" class="input-field font-mono" placeholder="192.0.2.10/32, 2001:db8::/32">
+            <small class="field-hint">Comma-separated IP, CIDR, or hostname ACL (`example.org`). Leave blank for unrestricted token access.</small>
+          </div>
+        </div>
+
+        <div class="form-group">
+          <label>Linked Source Groups</label>
+          <div id="epm-groups-list" class="permissions-grid"></div>
+          <small id="epm-groups-hint" class="field-hint"></small>
+        </div>
+
+        <div class="form-group">
+          <label>Linked Exclusion Lists</label>
+          <div id="epm-exclusions-list" class="permissions-grid"></div>
+          <small id="epm-exclusions-hint" class="field-hint"></small>
+        </div>
+
+        <div class="form-group">
+          <label class="checkbox-label">
+            <input type="checkbox" id="epm-dedupe-plain">
+            <span>Deduplicate subdomains on plain formats (<code>onlydomains</code> / <code>hosts</code>)</span>
+          </label>
+        </div>
+
+        <div class="form-group">
+          <label class="checkbox-label">
+            <input type="checkbox" id="epm-header-comments" checked>
+            <span>Include metadata header comments in DNS text feeds</span>
+          </label>
+        </div>
+
+        <div class="form-group">
+          <label class="checkbox-label">
+            <input type="checkbox" id="epm-active" checked>
+            <span>Endpoint is active (serves <code>/feed/v1/{token}/*</code> requests)</span>
+          </label>
+        </div>
+
+        <div class="form-actions">
+          <button type="submit" id="epm-submit-btn" class="btn btn-primary">Create Endpoint</button>
+          <button type="button" id="epm-cancel-btn" class="btn btn-cancel">Cancel</button>
+        </div>
+        <div id="epm-error" class="message error hidden"></div>
+      </form>
+    </div>
+  </div>
+
+  <!-- ═══════════════════════════════════════════════════ -->
+  <!-- Modal 6: Preview Export Endpoint Output             -->
+  <!-- ═══════════════════════════════════════════════════ -->
+  <div id="preview-endpoint-modal" class="modal-overlay hidden" role="dialog" aria-modal="true" aria-labelledby="preview-endpoint-modal-title">
+    <div class="modal-card modal-card-form">
+      <div class="modal-header">
+        <h3 id="preview-endpoint-modal-title">Preview Endpoint Output</h3>
+        <button type="button" id="preview-endpoint-close" class="btn-modal-close" aria-label="Close">&times;</button>
+      </div>
+      <input type="hidden" id="pm-endpoint-id">
+
+      <div class="filters mb-4">
+        <select id="pm-format-select" class="select-field font-mono">
+          <option value="onlydomains">onlydomains (OPNsense Unbound DNSBL)</option>
+          <option value="wildcard">wildcard (*.ads.example.com)</option>
+          <option value="adblock">adblock (||ads.example.com^)</option>
+          <option value="dnsmasq">dnsmasq (local=/ads.example.com/)</option>
+          <option value="rpz">rpz (BIND RPZ)</option>
+          <option value="hosts">hosts (0.0.0.0 ads.example.com)</option>
+          <option value="unbound">unbound (local-zone)</option>
+          <option value="controld">controld (Control D Folder JSON)</option>
+          <option value="squid">squid (OPNsense Squid ACL)</option>
+          <option value="squiddot">squiddot (Squid leading-dot ACL)</option>
+          <option value="squidguard">squidguard (SquidGuard archive domains)</option>
+        </select>
+        <select id="pm-limit-select" class="select-field font-mono preview-limit">
+          <option value="100">First 100 lines</option>
+          <option value="250">First 250 lines</option>
+          <option value="500">First 500 lines</option>
+          <option value="1000">First 1000 lines</option>
+        </select>
+        <button type="button" id="btn-pm-copy-url" class="btn btn-secondary btn-sm">Copy Feed URL</button>
+        <button type="button" id="btn-pm-copy-body" class="btn btn-highlight btn-sm">Copy Preview</button>
+      </div>
+
+      <div class="form-group">
+        <label>Format Feed URL</label>
+        <code id="pm-feed-url" class="feed-url-code"></code>
+      </div>
+
+      <div id="pm-companion-box" class="callout-banner hidden">
+        <div class="feed-companion-list">
+          <div class="feed-companion-row">
+            <span class="badge badge-info">Cas B · exceptions.txt</span>
+            <code id="pm-exceptions-url" class="feed-url-code"></code>
+            <button type="button" id="btn-pm-copy-exceptions" class="btn btn-secondary btn-sm">Copy</button>
+          </div>
+          <div class="feed-companion-row">
+            <span class="badge badge-scope">Cas C · standalone</span>
+            <code id="pm-standalone-url" class="feed-url-code"></code>
+            <button type="button" id="btn-pm-copy-standalone" class="btn btn-secondary btn-sm">Copy</button>
+          </div>
+        </div>
+      </div>
+
+      <div id="pm-squidguard-note" class="callout-banner hidden">
+        <div>
+          <strong>SquidGuard Archive Categories:</strong> Each category directory inside <code>list.tar.gz</code>
+          reflects the linked banlist (<code>ListSource</code>) name.
+        </div>
+      </div>
+
+      <div class="stat-strip">
+        <div class="stat-tile">
+          <span class="stat-label">Compiled Domains</span>
+          <span id="pm-total-count" class="stat-value accent">0</span>
+        </div>
+        <div class="stat-tile">
+          <span class="stat-label">Excluded by Allowlists</span>
+          <span id="pm-excluded-count" class="stat-value highlight">0</span>
+        </div>
+        <div class="stat-tile">
+          <span class="stat-label">SHA-256 ETag</span>
+          <span id="pm-etag" class="stat-value">—</span>
+        </div>
+      </div>
+
+      <pre id="pm-output-pre" class="output-block">Loading preview...</pre>
+      <div id="pm-error" class="message error hidden"></div>
+
+      <div class="form-actions">
+        <button type="button" id="pm-done-btn" class="btn btn-primary">Done</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- ═══════════════════════════════════════════════════ -->
+  <!-- Modal 7: Transfer Endpoint Owner (Master-only)      -->
+  <!-- ═══════════════════════════════════════════════════ -->
+  <div id="transfer-owner-modal" class="modal-overlay hidden" role="dialog" aria-modal="true" aria-labelledby="transfer-owner-title">
+    <div class="modal-card modal-card-form">
+      <div class="modal-header">
+        <h3 id="transfer-owner-title">Transfer Endpoint Ownership</h3>
+        <button type="button" id="transfer-owner-close" class="btn-modal-close" aria-label="Close">&times;</button>
+      </div>
+      <p id="tom-summary" class="subtitle"></p>
+      <form id="transfer-owner-form">
+        <input type="hidden" id="tom-endpoint-id">
+        <div class="form-group">
+          <label for="tom-owner-select">New Owning API Key <span class="required-marker">*</span></label>
+          <select id="tom-owner-select" class="select-field" required></select>
+          <small class="field-hint">Note: Daughter keys must hold <code>can_export</code> on every linked Source Group for public feed pulls to remain authorized.</small>
+        </div>
+        <div class="form-actions">
+          <button type="submit" id="tom-submit-btn" class="btn btn-primary">Transfer Owner</button>
+          <button type="button" id="tom-cancel-btn" class="btn btn-cancel">Cancel</button>
+        </div>
+        <div id="tom-error" class="message error hidden"></div>
+      </form>
+    </div>
+  </div>
+
+  <!-- ═══════════════════════════════════════════════════ -->
+  <!-- Modal 8: Create / Edit API Key (Master-only)        -->
+  <!-- ═══════════════════════════════════════════════════ -->
+  <div id="create-key-modal" class="modal-overlay hidden" role="dialog" aria-modal="true" aria-labelledby="create-key-modal-title">
+    <div class="modal-card modal-card-form">
+      <div class="modal-header">
+        <h3 id="create-key-modal-title">Create API Key</h3>
+        <button type="button" id="create-key-close-x" class="btn-modal-close" aria-label="Close">&times;</button>
+      </div>
+      <p id="create-key-modal-subtitle" class="subtitle">Issue a scoped Daughter API key with optional IP/CIDR bindings and initial List Group permissions.</p>
+      <form id="key-form">
+        <input type="hidden" id="kf-id">
+        <div class="form-grid">
+          <div class="form-group">
+            <label for="kf-name">Key Name <span class="required-marker">*</span></label>
+            <input type="text" id="kf-name" class="input-field" placeholder="e.g. Gateway Export Key" required>
+          </div>
+          <div class="form-group">
+            <label for="kf-bound-ips">Bound IPs / CIDRs (optional)</label>
+            <input type="text" id="kf-bound-ips" class="input-field font-mono" placeholder="192.0.2.10/32, 2001:db8::/32">
+          </div>
+        </div>
+
+        <div id="kf-active-group" class="form-group">
+          <label class="checkbox-label">
+            <input type="checkbox" id="kf-active" checked>
+            <span>API Key is active</span>
+          </label>
+        </div>
+
+        <div id="kf-master-note" class="rbac-note mb-4 hidden">
+          <strong>Master Key Immutability:</strong> The Master key's name, active state, and global rights cannot be altered via the API — only <code>bound_ips</code> may be updated here.
+        </div>
+
+        <div id="kf-initial-perms-section" class="form-group">
+          <label>Initial List Group Permissions (optional)</label>
+          <small class="field-hint mb-4">Grant per-group <code>can_manage_sources</code> and/or <code>can_export</code> rights immediately on creation.</small>
+          <div id="kf-initial-perms-list" class="perm-matrix-list"></div>
+        </div>
+
+        <div class="form-actions">
+          <button type="submit" id="kf-submit-btn" class="btn btn-primary">Create Key</button>
+          <button type="button" id="kf-cancel" class="btn btn-cancel">Cancel</button>
+        </div>
+        <div id="key-error" class="message error hidden"></div>
+      </form>
+    </div>
+  </div>
+
+  <!-- ═══════════════════════════════════════════════════ -->
+  <!-- Modal 9: Daughter Key Group Permissions             -->
+  <!-- ═══════════════════════════════════════════════════ -->
+  <div id="key-permissions-modal" class="modal-overlay hidden" role="dialog" aria-modal="true" aria-labelledby="key-permissions-title">
+    <div class="modal-card modal-card-form">
+      <div class="modal-header">
+        <h3 id="key-permissions-title">List Group Permissions</h3>
+        <button type="button" id="key-permissions-close" class="btn-modal-close" aria-label="Close">&times;</button>
+      </div>
+      <p id="kpm-subtitle" class="subtitle"></p>
+      <input type="hidden" id="kpm-key-id">
+      <div id="kpm-list" class="perm-matrix-list"></div>
+      <div id="kpm-error" class="message error hidden"></div>
+      <div class="form-actions">
+        <button type="button" id="kpm-done-btn" class="btn btn-primary">Done</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- ═══════════════════════════════════════════════════ -->
+  <!-- Modal 10: Single-Line Secret Reveal Modal           -->
+  <!-- ═══════════════════════════════════════════════════ -->
+  <div id="secret-reveal-modal" class="modal-overlay hidden" role="dialog" aria-modal="true" aria-labelledby="secret-reveal-title">
+    <div class="modal-card">
+      <div class="modal-header">
+        <h3 id="secret-reveal-title">API Key Credentials</h3>
+        <button type="button" id="secret-reveal-close" class="btn-modal-close" aria-label="Close">&times;</button>
+      </div>
+      <p id="secret-reveal-subtitle" class="subtitle">Copy these credentials now and store them securely.</p>
+      <div class="key-reveal">
+        <div id="minted-api-key-row">
+          <div class="key-reveal-row-head">
+            <span class="key-reveal-label">API Key (X-API-Key):</span>
+            <button type="button" id="btn-copy-minted-key" class="btn btn-secondary btn-sm">Copy</button>
+          </div>
+          <code id="minted-api-key" class="key-reveal-value"></code>
+        </div>
+        <div id="minted-signing-secret-row" class="mt-2">
+          <div class="key-reveal-row-head">
+            <span class="key-reveal-label">Signing Secret (HMAC-SHA256):</span>
+            <button type="button" id="btn-copy-minted-secret" class="btn btn-secondary btn-sm">Copy</button>
+          </div>
+          <code id="minted-signing-secret" class="key-reveal-value"></code>
+        </div>
+      </div>
+      <div class="form-actions">
+        <button type="button" id="minted-key-dismiss" class="btn btn-primary">Done</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- ═══════════════════════════════════════════════════ -->
+  <!-- Modal 11: Reassign Owned Endpoints Before Delete    -->
+  <!-- ═══════════════════════════════════════════════════ -->
+  <div id="reassign-key-modal" class="modal-overlay hidden" role="dialog" aria-modal="true" aria-labelledby="reassign-key-title">
+    <div class="modal-card modal-card-form">
+      <div class="modal-header">
+        <h3 id="reassign-key-title">Key Still Owns Export Endpoints</h3>
+        <button type="button" id="reassign-key-close" class="btn-modal-close" aria-label="Close">&times;</button>
+      </div>
+      <input type="hidden" id="rkm-key-id">
+      <p id="rkm-summary" class="subtitle"></p>
+      <ul id="rkm-endpoint-list" class="sample-list mb-4 reassignment-list"></ul>
+      <div class="form-group">
+        <label for="rkm-target-select">Reassign Owned Endpoints To</label>
+        <select id="rkm-target-select" class="select-field"></select>
+      </div>
+      <div class="form-actions">
+        <button type="button" id="rkm-confirm-btn" class="btn btn-danger">Reassign &amp; Delete Key</button>
+        <button type="button" id="rkm-cancel-btn" class="btn btn-cancel">Cancel</button>
+      </div>
+      <div id="rkm-error" class="message error hidden"></div>
+    </div>
+  </div>
+
+  <script src="./app.js"></script>
+</body>
+</html>

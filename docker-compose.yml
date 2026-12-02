@@ -1,0 +1,27 @@
+services:
+  simply-dns-list:
+    build: .
+    container_name: simply_dns_list
+    environment:
+      - DATABASE_URL=sqlite://data/simply_dns_list.db?mode=rwc
+      - RUST_LOG=info
+      - BIND_HOST=0.0.0.0
+      - PORT=3005
+      - DNS_LIST_REQUIRE_ENCRYPTION=true
+      # - INITIAL_MASTER_KEY=
+      # - INITIAL_MASTER_SECRET=
+      # - TRUSTED_PROXIES=
+    secrets:
+      - dns_list_encryption_key
+    networks:
+      - ext
+    volumes:
+      - ./data:/app/data
+    restart: unless-stopped
+
+networks:
+  ext:
+    external: true
+secrets:
+  dns_list_encryption_key:
+    file: ${DNS_LIST_ENCRYPTION_KEY_FILE:-./secrets/dns-list-encryption-key}
