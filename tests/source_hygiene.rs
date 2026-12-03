@@ -1802,16 +1802,16 @@ fn workflows_hooks_and_metadata_files_exist() {
         ".dockerignore",
         "LICENSE",
         "docker-compose.yml",
-        "GOALS.md",
-        "FEATURES.md",
-        "UI_CONTRACT.md",
-        "BENCHMARK_VERIFICATION.md",
-        "scripts/verify_req_traceability.sh",
-        "tests_blackbox/run_blackbox.py",
         "AGENT.MD",
         "README.md",
-        "API_REFERENCE.md",
-        "SCHEMA.MD",
+        "docs/INDEX.md",
+        "docs/specs/GOALS.md",
+        "docs/specs/FEATURES.md",
+        "docs/contracts/UI_CONTRACT.md",
+        "docs/contracts/API_REFERENCE.md",
+        "docs/contracts/SCHEMA.MD",
+        "scripts/verify_req_traceability.sh",
+        "tests_blackbox/run_blackbox.py",
         ".agents/skills/use-dns-list/SKILL.md",
     ] {
         assert!(repo_path(required).is_file(), "missing {required}");
@@ -1990,12 +1990,16 @@ fn production_endpoints<'a>(source: &'a str, code: Option<&str>) -> Vec<&'a str>
 #[test]
 fn onboarding_and_root_documentation_use_placeholder_endpoints() {
     for document in ["README.md", "AGENT.MD"] {
+        let content = read(document);
+        let head: Vec<_> = content.lines().take(10).collect();
         assert!(
-            read(document)
-                .lines()
-                .take(10)
-                .any(|line| line.contains("](GOALS.md)")),
-            "{document} must link to GOALS.md within the first 10 lines"
+            head.iter()
+                .any(|line| line.contains("](docs/specs/GOALS.md)")),
+            "{document} must link to docs/specs/GOALS.md within the first 10 lines"
+        );
+        assert!(
+            head.iter().any(|line| line.contains("](docs/INDEX.md)")),
+            "{document} must link to docs/INDEX.md within the first 10 lines"
         );
     }
     assert!(
@@ -2004,7 +2008,117 @@ fn onboarding_and_root_documentation_use_placeholder_endpoints() {
             .any(|line| line.trim() == "## Last Update"),
         "README.md must declare '## Last Update' for update-readme-each-month.yml"
     );
-    assert_ne!(read("GOALS.md").trim(), "");
+    assert_ne!(read("docs/specs/GOALS.md").trim(), "");
+}
+
+fn is_forbidden_working_markdown(path: &Path) -> bool {
+    if !path
+        .extension()
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("md"))
+    {
+        return false;
+    }
+    let Some(stem) = path.file_stem().and_then(|s| s.to_str()) else {
+        return false;
+    };
+    let upper_stem = stem.to_ascii_uppercase();
+    matches!(upper_stem.as_str(), "AGENT_NOTES" | "RESEARCH_BRIEF")
+        || upper_stem.starts_with("BENCHMARK_")
+        || upper_stem.ends_with("_REPORT")
+        || upper_stem.ends_with("_NOTES")
+        || upper_stem.ends_with("_PLAN")
+}
+
+fn docs_index_missing_entries(index_text: &str, doc_paths: &[PathBuf]) -> Vec<String> {
+    doc_paths
+        .iter()
+        .filter_map(|path| {
+            if !path
+                .extension()
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("md"))
+                || path == Path::new("docs/INDEX.md")
+            {
+                return None;
+            }
+            let rel = path.strip_prefix("docs").unwrap_or(path);
+            let rel_str = rel.to_string_lossy().replace('\\', "/");
+            (!index_text.contains(&rel_str)).then_some(rel_str)
+        })
+        .collect()
+}
+
+#[test]
+fn root_has_only_canonical_markdown_and_no_working_reports() {
+    let mut root_mds: Vec<String> = files_under(".", false)
+        .into_iter()
+        .filter(|path| {
+            path.extension()
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("md"))
+        })
+        .map(|path| path.to_string_lossy().into_owned())
+        .collect();
+    root_mds.sort();
+    assert_eq!(
+        root_mds,
+        vec!["AGENT.MD", "README.md"],
+        "repository root may only contain AGENT.MD and README.md; move durable docs under docs/"
+    );
+
+    let all_inputs = first_party_policy_inputs();
+    for path in &all_inputs {
+        assert!(
+            !is_forbidden_working_markdown(path),
+            "working/scratch markdown must not live in git: {}",
+            path.display()
+        );
+    }
+
+    let docs_files: Vec<PathBuf> = files_under("docs", true);
+    let missing_from_index = docs_index_missing_entries(&read("docs/INDEX.md"), &docs_files);
+    assert_eq!(
+        missing_from_index,
+        Vec::<String>::new(),
+        "every durable document under docs/ must be indexed in docs/INDEX.md"
+    );
+}
+
+#[test]
+fn documentation_hygiene_rejects_working_reports_and_unindexed_docs() {
+    for forbidden in [
+        "AGENT_NOTES.MD",
+        "RESEARCH_BRIEF.md",
+        "BENCHMARK_VERIFICATION.md",
+        "docs/AUDIT_REPORT.md",
+        "docs/SECURITY_COMPARISON_REPORT.md",
+        "docs/SESSION_NOTES.md",
+        "docs/ROLLOUT_PLAN.md",
+    ] {
+        assert!(
+            is_forbidden_working_markdown(Path::new(forbidden)),
+            "{forbidden} must be rejected as a working markdown artifact"
+        );
+    }
+    for allowed in [
+        "README.md",
+        "AGENT.MD",
+        "docs/INDEX.md",
+        "docs/specs/GOALS.md",
+        "docs/contracts/UI_CONTRACT.md",
+    ] {
+        assert!(
+            !is_forbidden_working_markdown(Path::new(allowed)),
+            "{allowed} must be permitted as canonical documentation"
+        );
+    }
+    let missing = docs_index_missing_entries(
+        "- [specs/GOALS.md](specs/GOALS.md)\n",
+        &[
+            PathBuf::from("docs/INDEX.md"),
+            PathBuf::from("docs/specs/GOALS.md"),
+            PathBuf::from("docs/contracts/ORPHAN.md"),
+        ],
+    );
+    assert_eq!(missing, vec!["contracts/ORPHAN.md"]);
 }
 
 fn source_hygiene_self_boundary(value: &str) -> bool {
@@ -2027,7 +2141,6 @@ fn source_hygiene_self_boundary(value: &str) -> bool {
             | "nested.field"
             | "ast.Call"
             | "ast.Name"
-            | "ast.parse"
             | "dec.func.id"
             | "node.name"
     )
@@ -2089,7 +2202,6 @@ fn protocol_or_parser_boundary(path: &Path, line: &str, value: &str) -> bool {
             dotted_call(line, value)
                 || matches!(value, "ast.Call" | "ast.Name" | "dec.func.id" | "node.name")
         }
-        "BENCHMARK_VERIFICATION.md" => value == "ast.parse" && line.contains("`ast.parse`"),
         "src/lib.rs" => value == "http.request" && line.contains("tracing::debug_span!"),
         "src/stream_analyzer.rs" => {
             value == "SCHILY.realsize" && line.contains("name.starts_with(")
@@ -2354,6 +2466,7 @@ fn source_distribution_policy_inputs() -> BTreeSet<PathBuf> {
         "tests_blackbox",
         "static",
         "scripts",
+        "docs",
         ".agents",
         ".cargo",
         ".github/workflows",
@@ -2361,23 +2474,26 @@ fn source_distribution_policy_inputs() -> BTreeSet<PathBuf> {
         ".githooks",
     ] {
         inputs.extend(files_under(dir, true).into_iter().filter(|path| {
-            matches!(
-                path.extension().and_then(|ext| ext.to_str()),
-                Some(
-                    "rs" | "js"
-                        | "css"
-                        | "html"
-                        | "svg"
-                        | "sh"
-                        | "py"
-                        | "md"
-                        | "yml"
-                        | "yaml"
-                        | "toml"
-                        | "txt"
-                        | "env"
-                )
-            ) || path == Path::new(".githooks/pre-push")
+            path.extension()
+                .and_then(|ext| ext.to_str())
+                .is_some_and(|ext| {
+                    ext.eq_ignore_ascii_case("md")
+                        || matches!(
+                            ext,
+                            "rs" | "js"
+                                | "css"
+                                | "html"
+                                | "svg"
+                                | "sh"
+                                | "py"
+                                | "yml"
+                                | "yaml"
+                                | "toml"
+                                | "txt"
+                                | "env"
+                        )
+                })
+                || path == Path::new(".githooks/pre-push")
         }));
     }
     inputs.insert(PathBuf::from("vendor/sea-orm/PATCH.md"));
@@ -2538,7 +2654,7 @@ fn in_repo_skill_is_valid_linked_and_uses_placeholder_endpoints() {
         "{skill_rel} frontmatter must declare a non-empty description"
     );
 
-    for document in ["AGENT.MD", "README.md", "GOALS.md"] {
+    for document in ["AGENT.MD", "README.md", "docs/specs/GOALS.md"] {
         assert!(
             read(document).contains(skill_rel),
             "{document} must link to {skill_rel}"
@@ -2664,7 +2780,7 @@ fn documentation_states_ext_only_and_the_fw_rules_manager_gateway_topology() {
     for document in [
         "README.md",
         "AGENT.MD",
-        "GOALS.md",
+        "docs/specs/GOALS.md",
         ".agents/skills/use-dns-list/SKILL.md",
     ] {
         let flattened = read(document)

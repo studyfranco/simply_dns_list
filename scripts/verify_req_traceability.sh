@@ -11,8 +11,9 @@ import sys
 
 root = pathlib.Path(".")
 
-# 1. Extract all active REQ-\d{3} identifiers from FEATURES.md (respecting heading depth for REMOVED)
-features_text = (root / "FEATURES.md").read_text(encoding="utf-8")
+# 1. Extract all active REQ-\d{3} identifiers from docs/specs/FEATURES.md (respecting heading depth for REMOVED)
+features_path = root / "docs" / "specs" / "FEATURES.md"
+features_text = features_path.read_text(encoding="utf-8")
 active_reqs: set[str] = set()
 removed_level: int | None = None
 for line in features_text.splitlines():
@@ -31,7 +32,7 @@ for line in features_text.splitlines():
         active_reqs.add(req_matches[0])
 
 if not active_reqs:
-    print("ERROR: No active REQ-XXX identifiers found in FEATURES.md", file=sys.stderr)
+    print("ERROR: No active REQ-XXX identifiers found in docs/specs/FEATURES.md", file=sys.stderr)
     sys.exit(1)
 
 # 2. AST-parse tests_blackbox/test_*.py for @req(...) decorators on def test_* and check skips
@@ -181,11 +182,11 @@ for wf in ci_files:
 
 failed = False
 if missing_reqs:
-    print(f"ERROR: Unmapped REQ-XXX in FEATURES.md missing @req test: {', '.join(missing_reqs)}", file=sys.stderr)
+    print(f"ERROR: Unmapped REQ-XXX in docs/specs/FEATURES.md missing @req test: {', '.join(missing_reqs)}", file=sys.stderr)
     failed = True
 if orphan_reqs:
     details = ", ".join(f"{r} ({'; '.join(unknown_test_reqs[r])})" for r in orphan_reqs)
-    print(f"ERROR: Orphan/unknown @req in tests_blackbox/ absent from FEATURES.md: {details}", file=sys.stderr)
+    print(f"ERROR: Orphan/unknown @req in tests_blackbox/ absent from docs/specs/FEATURES.md: {details}", file=sys.stderr)
     failed = True
 if untagged_tests:
     print(f"ERROR: Black-box test functions missing @req decorator: {', '.join(untagged_tests)}", file=sys.stderr)

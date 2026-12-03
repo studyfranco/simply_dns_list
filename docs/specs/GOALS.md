@@ -101,5 +101,5 @@ RFC 5737 / RFC 3849 documentation IP ranges (`192.0.2.0/24`, `198.51.100.0/24`, 
 `2001:db8::/32`), and loopback addresses (`127.0.0.1`, `::1`). Real upstream domains, private
 infrastructure hostnames, and live credentials are strictly forbidden.
 
-See [use-dns-list](.agents/skills/use-dns-list/SKILL.md) for the operational agent skill and
+See [use-dns-list](../../.agents/skills/use-dns-list/SKILL.md) for the operational agent skill and
 ready-to-run API / downstream consumer cookbooks.

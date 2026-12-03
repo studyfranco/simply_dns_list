@@ -7,3 +7,5 @@ data/*
 .claude/*
 example/*
 secrets/
+__pycache__/
+*.pyc

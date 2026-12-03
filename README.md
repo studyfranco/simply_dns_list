@@ -1,8 +1,9 @@
 # simply_dns_list
 
-See [GOALS.md](GOALS.md) for the mission, security invariants, and `ext`/`isolate` network
-boundary. See [use-dns-list](.agents/skills/use-dns-list/SKILL.md) for the operational agent
-skill and downstream resolver cookbooks.
+See [docs/INDEX.md](docs/INDEX.md) for the indexed documentation map and [docs/specs/GOALS.md](docs/specs/GOALS.md)
+for the mission, security invariants, and `ext`/`isolate` network boundary. See
+[use-dns-list](.agents/skills/use-dns-list/SKILL.md) for the operational agent skill and downstream
+resolver cookbooks.
 
 A high-assurance DNS blocklist aggregator, exclusion engine, and multi-format tokenized feed
 exporter written in Rust (`Axum` + `SeaORM` + `tokio`), listening on port `3005` by default.
@@ -48,10 +49,13 @@ exporter written in Rust (`Axum` + `SeaORM` + `tokio`), listening on port `3005`
 
 ## Documentation
 
-- [GOALS.md](GOALS.md) — Mission, non-goals, ecosystem role, `ext`/`isolate` boundary, security invariants.
+- [docs/INDEX.md](docs/INDEX.md) — Central documentation index organized by role.
+- [docs/specs/GOALS.md](docs/specs/GOALS.md) — Mission, non-goals, ecosystem role, `ext`/`isolate` boundary, security invariants.
+- [docs/specs/FEATURES.md](docs/specs/FEATURES.md) — Formal functional requirements (`REQ-001`..`REQ-024`) and Gherkin scenarios.
 - [AGENT.MD](AGENT.MD) — Architecture, directory layout, Rust/Clippy/SeaORM/UX/audit rules.
-- [API_REFERENCE.md](API_REFERENCE.md) — Exact HTTP routes, `CANONICAL_V1` signing, DTO payloads, and error codes.
-- [SCHEMA.MD](SCHEMA.MD) — All 13 normalized SeaORM database tables, indexes, and SQLite PRAGMAs.
+- [docs/contracts/API_REFERENCE.md](docs/contracts/API_REFERENCE.md) — Exact HTTP routes, `CANONICAL_V1` signing, DTO payloads, and error codes.
+- [docs/contracts/SCHEMA.MD](docs/contracts/SCHEMA.MD) — All 15 normalized SeaORM database tables, indexes, and SQLite PRAGMAs.
+- [docs/contracts/UI_CONTRACT.md](docs/contracts/UI_CONTRACT.md) — Stable WebUI selector contract (`#id` / `[data-*]`) and browser journeys.
 - [.agents/skills/use-dns-list/SKILL.md](.agents/skills/use-dns-list/SKILL.md) — Agent skill and complete cookbooks.
 - [LICENSE](LICENSE) — GNU General Public License v3.0.
 

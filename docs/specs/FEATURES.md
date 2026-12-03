@@ -1,6 +1,6 @@
 # `simply_dns_list` — Functional Specification (`FEATURES.md`)
 
-Observable functional requirements (`REQ-001`..`REQ-024`) with Gherkin scenarios. Non-negotiable security and platform invariants are defined in [GOALS.md](GOALS.md); HTTP routes and DTOs are in [API_REFERENCE.md](API_REFERENCE.md).
+Observable functional requirements (`REQ-001`..`REQ-024`) with Gherkin scenarios. Non-negotiable security and platform invariants are defined in [GOALS.md](GOALS.md); HTTP routes and DTOs are in [API_REFERENCE.md](../contracts/API_REFERENCE.md).
 
 ---
 

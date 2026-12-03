@@ -1,12 +1,14 @@
 # Simply DNS List — AI Agent Context & Directives
 
-See [GOALS.md](GOALS.md) for the mission, non-goals, security invariants, and `ext`/`isolate`
-network boundary. See [use-dns-list](.agents/skills/use-dns-list/SKILL.md) for the operational
-agent skill.
+See [docs/INDEX.md](docs/INDEX.md) for the role-indexed documentation map and [docs/specs/GOALS.md](docs/specs/GOALS.md)
+for the mission, non-goals, security invariants, and `ext`/`isolate` network boundary. See
+[use-dns-list](.agents/skills/use-dns-list/SKILL.md) for the operational agent skill.
 
 Companion references:
-- [API_REFERENCE.md](API_REFERENCE.md) — Exact HTTP routes, `CANONICAL_V1` contract, DTO payloads, and error codes.
-- [SCHEMA.MD](SCHEMA.MD) — All 13 SeaORM tables, constraints, indexes, and SQLite PRAGMA settings.
+- [docs/specs/FEATURES.md](docs/specs/FEATURES.md) — Observable requirements (`REQ-001`..`REQ-024`) with Gherkin scenarios.
+- [docs/contracts/API_REFERENCE.md](docs/contracts/API_REFERENCE.md) — Exact HTTP routes, `CANONICAL_V1` contract, DTO payloads, and error codes.
+- [docs/contracts/SCHEMA.MD](docs/contracts/SCHEMA.MD) — All 15 SeaORM tables, constraints, indexes, and SQLite PRAGMA settings.
+- [docs/contracts/UI_CONTRACT.md](docs/contracts/UI_CONTRACT.md) — Stable DOM selector contract (`#id` / `[data-*]`) and viewports.
 
 ---
 
@@ -78,7 +80,7 @@ from the client connection, and configure `TRUSTED_PROXIES` for the proxy peers.
   `DnsCache` hydration, scheduler + retention workers, graceful shutdown).
 - `src/api/` — HTTP handlers (`health`, `keys`, `groups`, `sources`, `exclusions`, `endpoints`,
   `logs_settings`, `support`).
-- `src/entities/` — SeaORM `DeriveEntityModel` structs (`13` tables + `prelude.rs`).
+- `src/entities/` — SeaORM `DeriveEntityModel` structs (`15` tables + `prelude.rs`).
 - `src/migration/` — In-repo SeaORM migration runner (`runner.rs`, zero `sea-orm-migration`) and
   versioned schema, credential, and exclusion migrations.
 - `src/parsers/` — `mod.rs`, `html_guard.rs`, `line_parsers.rs`, `csv_parser.rs`, `json_parser.rs`.

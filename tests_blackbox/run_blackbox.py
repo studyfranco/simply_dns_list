@@ -34,8 +34,8 @@ DEFAULT_BIN = REPO_ROOT / "target" / "debug" / "simply_dns_list"
 
 
 def load_active_reqs() -> list[str]:
-    """Extract active REQ-XXX identifiers from FEATURES.md, excluding REMOVED sections."""
-    features_file = REPO_ROOT / "FEATURES.md"
+    """Extract active REQ-XXX identifiers from docs/specs/FEATURES.md, excluding REMOVED sections."""
+    features_file = REPO_ROOT / "docs" / "specs" / "FEATURES.md"
     reqs: list[str] = []
     removed_level: int | None = None
     for line in features_file.read_text(encoding="utf-8").splitlines():

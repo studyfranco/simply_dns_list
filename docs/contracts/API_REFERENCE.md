@@ -4,7 +4,7 @@ Last Update: 2026-12-02
 
 Exhaustive reference of every HTTP route, `CANONICAL_V1` signing rule, JSON DTO (`#[serde(deny_unknown_fields)]`), query filter, and error response exposed by `simply_dns_list` (`src/lib.rs`).
 
-See also [GOALS.md](GOALS.md), [AGENT.MD](AGENT.MD), [SCHEMA.MD](SCHEMA.MD), and [.agents/skills/use-dns-list/SKILL.md](.agents/skills/use-dns-list/SKILL.md).
+See also [GOALS.md](../specs/GOALS.md), [AGENT.MD](../../AGENT.MD), [SCHEMA.MD](SCHEMA.MD), and [.agents/skills/use-dns-list/SKILL.md](../../.agents/skills/use-dns-list/SKILL.md).
 
 ---
 
