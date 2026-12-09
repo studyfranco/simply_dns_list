@@ -9,3 +9,4 @@ example/*
 secrets/
 __pycache__/
 *.pyc
+Cargo.lock

@@ -2,7 +2,7 @@
 FROM rust:1.98.1-slim-trixie@sha256:4cd829461bd5c4d511c32e269da9cb8929223b666519d8004e35fc8d1d771ab7 AS builder
 
 WORKDIR /app
-COPY Cargo.toml Cargo.lock ./
+COPY Cargo.toml ./
 COPY vendor vendor
 COPY src src
 COPY static static
@@ -10,7 +10,7 @@ COPY static static
 RUN apt-get update \
     && apt-get install -y --no-install-recommends build-essential ca-certificates pkg-config libssl-dev \
     && rm -rf /var/lib/apt/lists/*
-RUN cargo build --locked --release
+RUN cargo build --release
 
 FROM debian:trixie-slim@sha256:8aa5a7bf5a1955bddbe7d74fcdd0b91ab30e74362a8b73af672b0481b35b44a0
 

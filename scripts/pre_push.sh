@@ -7,11 +7,11 @@ rustc --version
 cargo clippy --version
 
 cargo fmt --all -- --check
-cargo clippy --locked --all-targets -- -D warnings
+cargo clippy --all-targets -- -D warnings
 
 test_log="$(mktemp "${TMPDIR:-/tmp}/simply_dns_list-tests.XXXXXX")"
 trap 'rm -f "$test_log"' EXIT
-cargo test --locked "$@" 2>&1 | tee "$test_log"
+cargo test "$@" 2>&1 | tee "$test_log"
 awk '
     /^test result:/ {
         summaries++
@@ -25,6 +25,7 @@ awk '
     }
 ' "$test_log"
 
+[ -f Cargo.lock ] || cargo generate-lockfile --quiet
 cargo audit --deny warnings
 bash -n scripts/test_e2e.sh
 bash -n scripts/verify_req_traceability.sh

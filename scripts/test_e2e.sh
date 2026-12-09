@@ -386,7 +386,7 @@ if ! "$PROJECT_ROOT/scripts/pre_push.sh" >"$WORK_DIR/preflight.log" 2>&1; then
 fi
 
 log "Building simply_dns_list..."
-if ! (cd "$PROJECT_ROOT" && cargo build --locked --quiet 2>"$WORK_DIR/build.log"); then
+if ! (cd "$PROJECT_ROOT" && cargo build --quiet 2>"$WORK_DIR/build.log"); then
     err "cargo build failed:"
     cat "$WORK_DIR/build.log" >&2
     exit 1
@@ -4129,7 +4129,7 @@ fi
 
 if SIMPLY_DNS_DATABASE_TEST_URLS="${E2E_DATABASE_TEST_URLS:-}" \
     bash -c 'if [ -z "$SIMPLY_DNS_DATABASE_TEST_URLS" ]; then unset SIMPLY_DNS_DATABASE_TEST_URLS; fi
-             exec cargo test --locked --lib portable_migrations_cover_clean_install_upgrade_interruption_and_storage -- --nocapture'; then
+             exec cargo test --lib portable_migrations_cover_clean_install_upgrade_interruption_and_storage -- --nocapture'; then
     record_pass "Clean, upgraded and interrupted migrations, sole Master, large storage and inclusive bounds"
 else
     record_fail "Database migration and storage contracts"

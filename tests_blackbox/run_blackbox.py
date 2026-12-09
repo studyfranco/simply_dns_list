@@ -438,7 +438,7 @@ def resolve_binary(build: bool) -> Path:
         return p
     if build or not DEFAULT_BIN.is_file():
         subprocess.run(
-            ["cargo", "build", "--locked", "--bin", "simply_dns_list"],
+            ["cargo", "build", "--bin", "simply_dns_list"],
             cwd=str(REPO_ROOT),
             check=True,
         )

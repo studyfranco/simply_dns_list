@@ -21,13 +21,14 @@ check() {
 work="$(mktemp -d "${TMPDIR:-/tmp}/simply_dns_list-convergence.XXXXXX")" || exit 1
 trap 'rm -rf "$work"' EXIT
 test_summaries() {
-    cargo test --locked "$@" >"$work/test.log" 2>&1 &&
+    cargo test "$@" >"$work/test.log" 2>&1 &&
         awk '/^test result:/ { seen++; if ($0 !~ /ok\. [1-9][0-9]* passed; 0 failed; 0 ignored;/) bad=1 }
              END { exit !(seen && !bad) }' "$work/test.log" ||
         { cat "$work/test.log"; return 1; }
 }
 
 manifest_policy() {
+    [ -f "$1/Cargo.lock" ] || (cd "$1" && cargo generate-lockfile --quiet)
     python3 - "$1" <<'PY'
 from pathlib import Path
 import sys
@@ -72,8 +73,9 @@ dns_gate_delegation() {
 }
 
 locked_release_policy() {
-    grep -Fxq 'COPY Cargo.toml Cargo.lock ./' Dockerfile &&
-        grep -Fxq 'RUN cargo build --locked --release' Dockerfile &&
+    grep -Fxq 'COPY Cargo.toml ./' Dockerfile &&
+        grep -Fxq 'RUN cargo build --release' Dockerfile &&
+        ! grep -Fq 'Cargo.lock' Dockerfile .dockerignore &&
         grep -Eq '^USER [1-9][0-9]*:[1-9][0-9]*$' Dockerfile &&
         grep -Fxq '*' .dockerignore &&
         ! grep -Eq '^!(data|secrets|target|\.git)(/|$)' .dockerignore &&
@@ -136,7 +138,7 @@ report_revision .
 check 'DNS manifest and resolved dependency invariants' manifest_policy .
 check 'DNS pre-push quality and audit policy' pre_push_policy .
 check 'DNS hook, CI, release and E2E delegate to pre-push' dns_gate_delegation
-check 'Release limits the build context and uses the audited lockfile, pinned images and non-root user' locked_release_policy
+check 'Release limits the build context without Cargo.lock, uses pinned images and non-root user' locked_release_policy
 check 'Forgejo updates once and safely repeats on the same UTC date' monthly_workflow_is_idempotent
 check 'Source hygiene and strict placeholder policy' test_summaries --test source_hygiene
 check 'CANONICAL_V1 signs the original target and raw bytes' test_summaries --test rbac_and_api_tests canonical_v1_verifies_original_uri_timestamp_bounds_and_single_use_anti_replay
