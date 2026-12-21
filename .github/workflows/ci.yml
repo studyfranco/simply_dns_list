@@ -100,6 +100,15 @@ jobs:
         id: chrome
       - name: Build binary
         run: cargo build
+      - name: Run automated UI checks (Layer 4)
+        env:
+          CHROMIUM_BIN: ${{ steps.chrome.outputs.chrome-path }}
+          CHROMIUM_NO_SANDBOX: "1"
+          PYTHONDONTWRITEBYTECODE: "1"
+          SIMPLY_DNS_LIST_BIN: ${{ github.workspace }}/target/debug/simply_dns_list
+        run: |
+          # Layer 4: tests_blackbox/test_ui_blackbox.py
+          PYTHONDONTWRITEBYTECODE=1 CHROMIUM_NO_SANDBOX=1 python3 -B tests_blackbox/run_blackbox.py --pattern test_ui_blackbox
       - name: Run black-box suite
         env:
           CHROMIUM_BIN: ${{ steps.chrome.outputs.chrome-path }}

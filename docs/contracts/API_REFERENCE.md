@@ -87,7 +87,13 @@ Every `/api/*` route enforces `middleware::auth_middleware`:
 - Single-use anti-replay (`src/replay.rs`) consumes a verified signature for the entire replay window, even if the handler returns `5xx`. The ledger retains entries for twice the configured skew plus one second and returns `503` when all 250,000 slots are live.
 - After an ambiguous mutation response or transport failure, check the resource and audit logs with fresh signed reads. For a token rotation, read the endpoint to retrieve the current URL. Submit another mutation with a fresh timestamp and signature only after confirming the previous operation's outcome.
 - Signed API responses carry `Cache-Control: no-store`. The dashboard uses a same-origin CSP and `Referrer-Policy: no-referrer`, with CORS disabled.
-- `bound_ips`: checked after signature verification against the resolved client IP (`TRUSTED_PROXIES`-aware `X-Forwarded-For` / `X-Real-IP`).
+- `bound_ips` (along with feed rate limiting and audit logging) resolves the effective client IP after signature verification with fail-closed `TRUSTED_PROXIES` precedence:
+  1. If the normalized peer IP is **not** in `TRUSTED_PROXIES`, ignore `X-Forwarded-For` and `X-Real-IP` and return the normalized peer IP.
+  2. If the normalized peer IP **is** in `TRUSTED_PROXIES`, collect comma-separated non-empty trimmed hops across all `X-Forwarded-For` headers and traverse right-to-left:
+     - If any non-empty hop fails ASCII/IP parsing, fail closed out of `X-Forwarded-For` immediately (do not skip malformed hops to continue left).
+     - Otherwise select the first valid non-trusted normalized IP encountered right-to-left.
+  3. If `X-Forwarded-For` is absent, empty, trusted-only, or aborted on an unparseable hop, inspect all `X-Real-IP` headers: accept `X-Real-IP` only when every present header is valid ASCII, parses to an `IpAddr`, all values normalize to the same IP, and that IP is non-trusted.
+  4. Otherwise fall back to the normalized peer IP.
 
 ### Strict Payload & Error Model
 
@@ -181,7 +187,7 @@ Response headers & caching:
   - `is_master` is structurally absent (`deny_unknown_fields`). `is_active` and `permissions[].can_export` default to `true`; `can_manage_sources` defaults to `false`.
   - Returns `201 Created` `MintedKeyResponse` (flattened `KeyResponse` + one-time `api_key` and `signing_secret`).
 - `PUT /api/keys/{id}` & `PATCH /api/keys/{id}` *(Master)* -> `UpdateKeyPayload`:
-  `{ "name"?: string, "bound_ips"?: string, "is_active"?: bool }`. On the Master key, only `bound_ips` may change (`403` otherwise); `""` clears `bound_ips`.
+  `{ "name"?: string, "bound_ips"?: string, "is_active"?: bool }` -> `200 OK` `KeyResponse` (never includes `api_key` or `signing_secret`). On the Master key, only `bound_ips` may change (`403` otherwise); `""` clears `bound_ips`. Across all `KeyResponse` and `MintedKeyResponse` endpoints (`GET /api/auth/me`, `GET /api/keys`, `POST /api/keys`, `PUT`/`PATCH /api/keys/{id}`, `POST /api/keys/{id}/rotate`), `owned_endpoint_count` reflects the key's exact current export endpoint count.
 - `DELETE /api/keys/{id}?reassign_to=<uuid>` *(Master)* -> `204 No Content` (refuses Master deletion with `403`, refuses deleting a key owning endpoints without `?reassign_to=` with `409 ConflictWithDetails`).
 - `POST /api/keys/{id}/rotate` *(Master)* -> `200 OK` `MintedKeyResponse` (Daughter only; rotates both `X-API-Key` and `signing_secret`).
 - `POST /api/keys/{id}/rotate-secret` *(Master)* -> `200 OK` `{ "id", "name", "prefix", "signing_secret" }` (Daughter only).
@@ -267,7 +273,8 @@ In remote allowlists, `example.com` allows the apex alone and `*.example.com` al
 - `POST /api/exclusions` *(Master)* -> `CreateExclusionPayload`:
   `{ "name": string, "description"?: string, "is_global"?: bool (default false), "is_active"?: bool (default true), "source_url"?: string, "allow_empty"?: bool (default false), "refresh_interval_seconds"?: i32 (>= 60, defaults to 3600 when source_url is set) }` -> `201 Created`.
 - `GET /api/exclusions/{id}` *(Master or any group grant)* -> `ExclusionGroupDetailResponse` (flattened `ExclusionGroupResponse` + `entries: exclusion_entry::Model[]` + `sources: ExclusionSourceResponse[]`).
-- `PUT /api/exclusions/{id}` *(Master)* -> `UpdateExclusionPayload` (`""` clears `source_url` and deletes remote snapshot) -> `ExclusionGroupResponse`.
+- `PUT /api/exclusions/{id}` *(Master)* -> `UpdateExclusionPayload` (`""` clears `source_url` and deletes remote snapshot) -> `200 OK` `ExclusionGroupResponse`.
+  When `source_url` (after update) or active child `exclusion_sources` exist (`has_remote = true`), `refresh_interval_seconds < 60` (including `0`) returns `400 Bad Request`, omitting `refresh_interval_seconds` preserves the existing interval (or defaults to `3600` when unset), and `>= 60` succeeds (`200 OK`). When neither `source_url` nor active child `exclusion_sources` exist, `0` clears the scheduled interval (`null`) and `>= 60` succeeds (`200 OK`).
   Responses include `has_source_url`, `allow_empty`, `is_active` and `next_refresh_at`. The URL is write-only and omission on update preserves it. Disabling a group suspends its exclusions and
   scheduled refreshes. Changes to activation or refresh cadence recalculate the next remote refresh.
 - `DELETE /api/exclusions/{id}` *(Master)* -> `204 No Content`.

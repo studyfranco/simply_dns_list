@@ -25,11 +25,17 @@ Observable functional requirements (`REQ-001`..`REQ-024`) with Gherkin scenarios
 - **Given** any `/api/*` request with `X-API-Key`, `X-Timestamp`, and `X-Signature-256`
 - **When** the daemon verifies `HMAC-SHA256(METHOD\nORIGINAL_URI\nTIMESTAMP\nRAW_BODY)`
 - **Then** timestamps outside `±SIGNATURE_MAX_AGE_SECONDS` (default 300s) or bodies over 8 MiB are rejected, verified signatures are consumed single-use across the replay window even if the handler returns `5xx`, exactly one active Master key is pinned, and per-key secrets, feed tokens, and upstream credentials are sealed at rest with `XChaCha20-Poly1305`.
+- **Given** an authenticated key (or Master managing Daughter keys) owning zero or more export endpoints
+- **When** the caller reads key metadata (`GET /api/auth/me`, `GET /api/keys`, `PUT /api/keys/{id}`, `PATCH /api/keys/{id}`) or mints/rotates a key (`POST /api/keys`, `POST /api/keys/{id}/rotate`)
+- **Then** every returned key metadata record reports the exact `owned_endpoint_count` matching that key's current export endpoints; metadata read and update endpoints never return `api_key` or `signing_secret`, whereas mint and rotate endpoints return only the newly minted one-time credentials for the target key without exposing stored or other keys' secrets, and non-Master access to `/api/keys*` is rejected with `403 Forbidden`.
 
-### REQ-005 — Daughter RBAC Scoping & `bound_ips` ACLs
+### REQ-005 — Daughter RBAC Scoping, `bound_ips` ACLs & Trusted-Proxy Client IP Resolution
 - **Given** a Daughter API key with per-group `can_manage_sources` / `can_export` grants and optional `bound_ips`
 - **When** the Daughter calls `/api/*` or a client pulls `/feed/v1/{token}/*`
 - **Then** requests from non-matching client IPs receive `403 Forbidden`, Daughter requests targeting ungranted or non-existent group/source/endpoint IDs return `403 Forbidden` before `404` existence checks, and Master-only routes (`/api/keys*`, `/api/settings`, `/api/audit-logs`) reject Daughter keys with `403 Forbidden`.
+- **Given** an incoming `/api/*` or `/feed/v1/{token}/*` request arriving from a peer IP with optional `X-Forwarded-For` and `X-Real-IP` headers and configured `TRUSTED_PROXIES`
+- **When** the daemon resolves the effective client IP for `bound_ips` ACLs, rate limiting, and audit logs
+- **Then** untrusted peer connections ignore all forwarding headers and resolve to the normalized peer IP; trusted proxy connections evaluate concatenated `X-Forwarded-For` header values right-to-left and select the first valid non-trusted IP, failing closed out of `X-Forwarded-For` immediately if any non-empty hop encountered during right-to-left traversal is unparseable (or when `X-Forwarded-For` is absent, empty, or contains only trusted hops), falling back to `X-Real-IP` only when a single consistent valid non-trusted IP is provided (rejecting unparseable, trusted-proxy, or conflicting multiple `X-Real-IP` headers), and finally falling back to the normalized peer IP.
 
 ---
 
@@ -101,6 +107,9 @@ Observable functional requirements (`REQ-001`..`REQ-024`) with Gherkin scenarios
 - **Given** global or endpoint-linked `exclusion_groups` containing manual `exclusion_entries` (`match_subdomains`/`is_wildcard` + `comment`), legacy `source_url`, and child `exclusion_sources`
 - **When** an endpoint is compiled
 - **Then** all active global and linked exclusion groups' manual entries and LKG remote snapshots are unioned before rendering output formats.
+- **Given** an existing exclusion group updated via `PUT /api/exclusions/{id}`
+- **When** the request supplies or omits `refresh_interval_seconds`
+- **Then** when a legacy `source_url` or active child `exclusion_sources` exist, `refresh_interval_seconds < 60` (including `0`) is rejected fail-closed with `400 Bad Request`, omitting `refresh_interval_seconds` preserves the existing schedule (or defaults to `3600` when unset or zero), and supplying an interval `>= 60` succeeds (`200 OK`); when neither a legacy `source_url` nor active child `exclusion_sources` exist, non-zero intervals `< 60` are rejected with `400 Bad Request`, omitting preserves the existing value, an interval `>= 60` succeeds, and `0` clears the scheduled interval.
 
 ### REQ-017 — Wildcard vs Bare Apex Exclusion Scope
 - **Given** a blocked domain `ads.example.com` and subdomain `sub.ads.example.com`
@@ -144,8 +153,17 @@ Observable functional requirements (`REQ-001`..`REQ-024`) with Gherkin scenarios
 - **Given** an administrator opening the WebUI directly or behind a stripping/preserving reverse proxy
 - **When** signing in with `CANONICAL_V1` credentials (and optional `API Base Path Override`) and managing Source Groups, Banlist Sources (including dry-run `Test URL` skip breakdown), and Exclusion Groups (including `exclusion_sources` and manual entries)
 - **Then** requests are signed in-browser, Master-only tabs (`API Keys`, `Audit Logs`) are hidden for Daughter keys, and all CRUD/refresh/test actions reflect live server state with inline error banners on failure.
+- **Given** an exclusion group that has a legacy remote URL or one or more child remote exclusion sources (active or inactive), even if its stored refresh interval was previously unset or zero
+- **When** an administrator opens and saves the exclusion group edit dialog without setting a legacy URL
+- **Then** the editor preserves its valid refresh interval (`>= 60` seconds) or defaults to `3600` seconds when previously unset/zero, and saving updates the group cleanly without submitting a zero refresh interval.
+- **Given** any open dashboard dialog, including the remote exclusion source dialog
+- **When** the administrator triggers global modal dismissal (such as pressing `Escape` or clicking the backdrop overlay)
+- **Then** all open dialogs—including the remote exclusion source dialog—close cleanly without issuing any state-changing API requests.
+- **Given** an authenticated dashboard session inspecting Sources and Exclusions views
+- **When** assistive technologies or accessibility audits inspect the filter and modal form controls mapped in `docs/contracts/UI_CONTRACT.md` (manual exclusion-entry filter, source dry-run view selector, and exclusion refresh-interval control)
+- **Then** every interactive control exposes a non-empty accessible name while preserving all contracted UI selectors.
 
 ### REQ-024 — Export Endpoints, Preview, Logs, Keys & Browser Parity
 - **Given** an authenticated session at desktop (`2200x1100`) and mobile (`390x844`) viewports
 - **When** creating/previewing Export Endpoints across all 11 formats (including Cas B `exceptions.txt`, Cas C `?mode=standalone`, and SquidGuard `ListSource` notes), filtering Sync/Audit Logs, or managing/minting/reassigning API Keys
-- **Then** all tables, modals, and secret-reveal fields fit without horizontal page overflow (`scrollWidth <= innerWidth`), clipboard copy works, and `0` uncaught JS, console, or CSP errors occur.
+- **Then** all tables, modals, and secret-reveal fields fit without horizontal page overflow (`scrollWidth <= innerWidth`), clipboard copy works, every filter and modal selection control across Export Preview, Sync Logs, and Audit Logs (mapped in `docs/contracts/UI_CONTRACT.md`) exposes a non-empty accessible name with all contracted selectors preserved, and `0` uncaught JS, console, or CSP errors occur.

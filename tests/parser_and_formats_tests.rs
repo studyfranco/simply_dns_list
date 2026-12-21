@@ -438,10 +438,10 @@ fn all_eight_output_formats_round_trip_through_auto_parser() {
             assert_eq!(rendered.domain_count, 3);
             assert!(rendered.etag.starts_with('"') && rendered.etag.ends_with('"'));
             if matches!(fmt, OutputFormat::Squid | OutputFormat::SquidDot) {
-                assert!(!rendered.body.contains('#'));
+                assert!(!rendered.body_str().contains('#'));
             }
 
-            let reparsed = parse_feed(&rendered.body, ParserMode::Auto, None)
+            let reparsed = parse_feed(rendered.body_str(), ParserMode::Auto, None)
                 .unwrap_or_else(|e| panic!("roundtrip failed for {fmt:?}: {e}"));
             assert_eq!(reparsed.detected_format, expected_detected);
             assert_eq!(reparsed.skipped_count, 0);
@@ -459,7 +459,7 @@ fn all_eight_output_formats_round_trip_through_auto_parser() {
 
         let sg = render_feed(&domains, &[], OutputFormat::SquidGuard, &meta).expect("squidguard");
         assert_eq!(sg.domain_count, 3);
-        assert!(!sg.body.contains('#'));
+        assert!(!sg.body_str().contains('#'));
         let unpacked = decompress_payload(sg.as_bytes(), 16_384).expect("gunzip squidguard tar");
         let reparsed_sg =
             parse_feed(&decode_text_lossy(&unpacked), ParserMode::Auto, None).expect("parse sg");
@@ -1175,14 +1175,14 @@ fn exact_only_exclusions_across_all_formats() {
         endpoint
             .render(OutputFormat::Adblock)
             .expect("render feed")
-            .body
+            .body_str()
             .contains("@@||subtree.other.example.test^")
     );
     let folder: serde_json::Value = serde_json::from_str(
-        &endpoint
+        endpoint
             .render(OutputFormat::ControlD)
             .expect("render feed")
-            .body,
+            .body_str(),
     )
     .expect("folder JSON");
     assert_eq!(
@@ -1264,7 +1264,11 @@ fn verify_exact_only_text_formats(endpoint: &mut CompiledEndpoint) {
             ],
         ),
     ] {
-        let body = &endpoint.render(format).expect("render feed").body;
+        let body = endpoint
+            .render(format)
+            .expect("render feed")
+            .body_str()
+            .to_owned();
         for line in present {
             assert!(
                 body.lines().any(|actual| actual == line),
@@ -1285,7 +1289,7 @@ fn verify_companion_and_standalone_variants(endpoint: &mut CompiledEndpoint) {
         .render_with_variant(OutputFormat::Wildcard, FeedVariant::Exceptions)
         .expect("wildcard exceptions");
     assert_eq!(
-        wildcard_exceptions.body,
+        wildcard_exceptions.body_str(),
         "allow.parent.example.test\nsubtree.other.example.test\n"
     );
     assert_eq!(wildcard_exceptions.domain_count, 2);
@@ -1295,14 +1299,14 @@ fn verify_companion_and_standalone_variants(endpoint: &mut CompiledEndpoint) {
         .render_with_variant(OutputFormat::OnlyDomains, FeedVariant::Exceptions)
         .expect("onlydomains exceptions");
     assert_eq!(
-        onlydomains_exceptions.body,
+        onlydomains_exceptions.body_str(),
         "allow.parent.example.test\nsubtree.other.example.test\n"
     );
 
     let wildcard_standalone = endpoint
         .render_with_variant(OutputFormat::Wildcard, FeedVariant::Standalone)
         .expect("wildcard standalone");
-    let wildcard_lines: Vec<&str> = wildcard_standalone.body.lines().collect();
+    let wildcard_lines: Vec<&str> = wildcard_standalone.body_str().lines().collect();
     assert_eq!(
         wildcard_lines,
         [
@@ -1316,7 +1320,7 @@ fn verify_companion_and_standalone_variants(endpoint: &mut CompiledEndpoint) {
     let onlydomains_standalone = endpoint
         .render_with_variant(OutputFormat::OnlyDomains, FeedVariant::Standalone)
         .expect("onlydomains standalone");
-    let onlydomains_lines: Vec<&str> = onlydomains_standalone.body.lines().collect();
+    let onlydomains_lines: Vec<&str> = onlydomains_standalone.body_str().lines().collect();
     assert_eq!(
         onlydomains_lines,
         [
@@ -1367,17 +1371,21 @@ fn standalone_and_exceptions_cover_cas_b_and_cas_c_edge_cases() {
         .render_with_variant(OutputFormat::OnlyDomains, FeedVariant::Exceptions)
         .expect("exceptions feed");
     assert!(
-        exc.body
+        exc.body_str()
             .starts_with("# Title: simply_dns_list - Cas B/C edge\n")
     );
-    let exc_domains: Vec<&str> = exc.body.lines().filter(|l| !l.starts_with('#')).collect();
+    let exc_domains: Vec<&str> = exc
+        .body_str()
+        .lines()
+        .filter(|l| !l.starts_with('#'))
+        .collect();
     assert_eq!(exc_domains, ["login.example.com"]);
 
     let wild_standalone = ep
         .render_with_variant(OutputFormat::Wildcard, FeedVariant::Standalone)
         .expect("wildcard standalone");
     let wild_domains: Vec<&str> = wild_standalone
-        .body
+        .body_str()
         .lines()
         .filter(|l| !l.starts_with('#'))
         .collect();
@@ -1394,7 +1402,7 @@ fn standalone_and_exceptions_cover_cas_b_and_cas_c_edge_cases() {
         .render_with_variant(OutputFormat::OnlyDomains, FeedVariant::Standalone)
         .expect("onlydomains standalone");
     let only_domains: Vec<&str> = only_standalone
-        .body
+        .body_str()
         .lines()
         .filter(|l| !l.starts_with('#'))
         .collect();
@@ -1493,7 +1501,7 @@ async fn compiled_rpz_preserves_blocked_wildcard_under_exact_excluded_child()
         .expect("production RPZ feed");
 
     let records: Vec<_> = rendered
-        .body
+        .body_str()
         .lines()
         .filter(|line| line.contains(" CNAME "))
         .collect();

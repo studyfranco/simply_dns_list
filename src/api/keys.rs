@@ -5,7 +5,7 @@ use std::collections::HashMap;
 use axum::{Extension, Json, extract::State, http::StatusCode, response::IntoResponse};
 use sea_orm::{
     ActiveModelTrait, ActiveValue::Set, ColumnTrait, ConnectionTrait, DatabaseTransaction,
-    EntityTrait, QueryFilter, QueryOrder, TransactionTrait,
+    EntityTrait, PaginatorTrait, QueryFilter, QueryOrder, QuerySelect, TransactionTrait,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -114,11 +114,18 @@ pub async fn list_api_keys(
         .all(&state.db)
         .await?;
     let all_perms = load_all_permission_views(&state.db).await?;
-    let endpoints = ExportEndpoint::find().all(&state.db).await?;
+    let endpoint_counts = ExportEndpoint::find()
+        .select_only()
+        .column(export_endpoint::Column::OwnerKeyId)
+        .column_as(export_endpoint::Column::Id.count(), "cnt")
+        .group_by(export_endpoint::Column::OwnerKeyId)
+        .into_tuple::<(Uuid, i64)>()
+        .all(&state.db)
+        .await?;
 
-    let mut owned_counts: HashMap<Uuid, usize> = HashMap::new();
-    for ep in endpoints {
-        *owned_counts.entry(ep.owner_key_id).or_default() += 1;
+    let mut owned_counts: HashMap<Uuid, usize> = HashMap::with_capacity(endpoint_counts.len());
+    for (owner_key_id, cnt) in endpoint_counts {
+        owned_counts.insert(owner_key_id, usize::try_from(cnt).unwrap_or(0));
     }
 
     let mut perms_by_key: HashMap<Uuid, Vec<KeyPermissionView>> = HashMap::new();
@@ -798,11 +805,13 @@ async fn build_single_key_view(
     model: api_key::Model,
 ) -> Result<KeyResponse, AppError> {
     let permissions = load_key_permission_views(db, model.id).await?;
-    let owned_endpoint_count = ExportEndpoint::find()
-        .filter(export_endpoint::Column::OwnerKeyId.eq(model.id))
-        .all(db)
-        .await?
-        .len();
+    let owned_endpoint_count = usize::try_from(
+        ExportEndpoint::find()
+            .filter(export_endpoint::Column::OwnerKeyId.eq(model.id))
+            .count(db)
+            .await?,
+    )
+    .map_err(|_| AppError::Internal)?;
     Ok(KeyResponse {
         id: model.id,
         name: model.name,

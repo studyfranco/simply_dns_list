@@ -12,6 +12,7 @@ Environment variables:
 from __future__ import annotations
 
 import base64
+import errno
 import hashlib
 import json
 import os
@@ -20,7 +21,9 @@ import shutil
 import socket
 import struct
 import subprocess
+import sys
 import tempfile
+import threading
 import time
 import urllib.request
 from typing import Any
@@ -149,8 +152,10 @@ class WebSocketClient:
     def close(self) -> None:
         try:
             self._sock.close()
-        except OSError:
-            pass
+        except OSError as exc:
+            if exc.errno not in (errno.EBADF, errno.ENOTCONN):
+                raise
+            sys.stderr.write(f"[cdp_helper] ignoring closed socket teardown: {exc}\n")
 
 
 class CDPPage:
@@ -253,6 +258,31 @@ class CDPPage:
             {"width": width, "height": height, "deviceScaleFactor": 1, "mobile": width < 600},
         )
 
+    def press_key(self, key: str, code: str, windows_virtual_key_code: int) -> None:
+        """Dispatch a trusted keyDown + keyUp event pair over CDP."""
+        cdp_domain = "Input"
+        event_method = f"{cdp_domain}.dispatchKeyEvent"
+        for event_type in ("keyDown", "keyUp"):
+            self.call(
+                event_method,
+                {
+                    "type": event_type,
+                    "key": key,
+                    "code": code,
+                    "windowsVirtualKeyCode": windows_virtual_key_code,
+                },
+            )
+
+    def click_at(self, x: int, y: int, button: str = "left") -> None:
+        """Dispatch a trusted mousePressed + mouseReleased click at viewport coordinates."""
+        cdp_domain = "Input"
+        event_method = f"{cdp_domain}.dispatchMouseEvent"
+        for event_type in ("mousePressed", "mouseReleased"):
+            self.call(
+                event_method,
+                {"type": event_type, "x": x, "y": y, "button": button, "clickCount": 1},
+            )
+
     def close(self) -> None:
         self.ws.close()
 
@@ -275,6 +305,8 @@ class HeadlessChromium:
             self.chromium_bin,
             "--headless",
             "--disable-gpu",
+            "--disable-dev-shm-usage",
+            "--no-proxy-server",
             "--remote-debugging-port=0",
             f"--user-data-dir={self.user_data_dir}",
             "--no-first-run",
@@ -285,8 +317,14 @@ class HeadlessChromium:
         if os.environ.get("CHROMIUM_NO_SANDBOX") == "1" or (hasattr(os, "geteuid") and os.geteuid() == 0):
             args.insert(2, "--no-sandbox")
 
+        env = os.environ.copy()
+        # Clear inherited desktop D-Bus socket so headless Chromium does not stall on local HTTP navigation.
+        env["DBUS_SESSION_BUS_ADDRESS"] = ""
+        self._stderr_lines: list[str] = []
+
         self.proc = subprocess.Popen(
             args,
+            env=env,
             stdout=subprocess.PIPE,
             stderr=subprocess.STDOUT,
             text=True,
@@ -297,15 +335,27 @@ class HeadlessChromium:
             line = self.proc.stdout.readline()
             if not line:
                 if self.proc.poll() is not None:
-                    raise RuntimeError(f"Chromium exited early with code {self.proc.returncode}")
+                    raise RuntimeError(
+                        f"Chromium exited early with code {self.proc.returncode}: {''.join(self._stderr_lines)}"
+                    )
                 time.sleep(0.05)
                 continue
+            self._stderr_lines.append(line)
             m = re.search(r"DevTools listening on ws://127\.0\.0\.1:(\d+)/", line)
             if m:
                 self.debug_port = int(m.group(1))
                 break
         if self.debug_port is None:
-            raise RuntimeError("Timed out waiting for Chromium DevTools port")
+            raise RuntimeError(
+                "Timed out waiting for Chromium DevTools port: " + "".join(self._stderr_lines)
+            )
+
+        def _drain_chromium_output() -> None:
+            assert self.proc is not None and self.proc.stdout is not None
+            for ln in self.proc.stdout:
+                self._stderr_lines.append(ln)
+
+        threading.Thread(target=_drain_chromium_output, daemon=True).start()
 
         with urllib.request.urlopen(f"http://127.0.0.1:{self.debug_port}/json/list", timeout=5) as resp:
             targets = json.loads(resp.read().decode("utf-8"))

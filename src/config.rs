@@ -248,7 +248,48 @@ pub fn parse_trusted_proxies(raw: &str) -> Result<Vec<ProxyMatcher>, Vec<Invalid
 }
 
 fn is_trusted(ip: IpAddr, trusted: &[IpNet]) -> bool {
-    trusted.iter().any(|net| net.contains(&ip))
+    let mapped_v6 = match ip {
+        IpAddr::V4(v4) => Some(IpAddr::V6(v4.to_ipv6_mapped())),
+        IpAddr::V6(_) => None,
+    };
+    trusted
+        .iter()
+        .any(|net| net.contains(&ip) || mapped_v6.is_some_and(|v6| net.contains(&v6)))
+}
+
+fn resolve_xff(headers: &axum::http::HeaderMap, trusted: &[IpNet]) -> Option<IpAddr> {
+    for header in headers.get_all("x-forwarded-for").iter().rev() {
+        let Ok(raw) = header.to_str() else {
+            return None;
+        };
+        for hop in raw.rsplit(',').map(str::trim).filter(|s| !s.is_empty()) {
+            let Ok(parsed) = hop.parse::<IpAddr>() else {
+                return None;
+            };
+            let normalized = normalize_ip(parsed);
+            if !is_trusted(normalized, trusted) {
+                return Some(normalized);
+            }
+        }
+    }
+    None
+}
+
+fn resolve_real_ip(headers: &axum::http::HeaderMap, trusted: &[IpNet]) -> Option<IpAddr> {
+    let mut candidate: Option<IpAddr> = None;
+    for header in headers.get_all("x-real-ip") {
+        let raw = header.to_str().ok()?.trim();
+        let parsed = normalize_ip(raw.parse::<IpAddr>().ok()?);
+        if is_trusted(parsed, trusted) {
+            return None;
+        }
+        match candidate {
+            Some(prev) if prev != parsed => return None,
+            Some(_) => {}
+            None => candidate = Some(parsed),
+        }
+    }
+    candidate
 }
 
 /// Resolves the effective client IP from `peer` and forwarding headers when `peer` is trusted.
@@ -263,30 +304,9 @@ pub fn resolve_client_ip(
         return peer;
     }
 
-    let hops: Vec<IpAddr> = headers
-        .get_all("x-forwarded-for")
-        .iter()
-        .filter_map(|h| h.to_str().ok())
-        .flat_map(|forwarded| forwarded.split(','))
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .filter_map(|s| s.parse::<IpAddr>().ok())
-        .map(normalize_ip)
-        .collect();
-    if let Some(client) = hops.into_iter().rev().find(|ip| !is_trusted(*ip, trusted)) {
-        return client;
-    }
-
-    if let Some(real_ip) = headers
-        .get("X-Real-IP")
-        .and_then(|h| h.to_str().ok())
-        .map(str::trim)
-        .and_then(|s| s.parse::<IpAddr>().ok())
-    {
-        return normalize_ip(real_ip);
-    }
-
-    peer
+    resolve_xff(headers, trusted)
+        .or_else(|| resolve_real_ip(headers, trusted))
+        .unwrap_or(peer)
 }
 
 /// Invalid startup configuration.
@@ -629,13 +649,149 @@ mod tests {
             })
             .collect();
         let mut headers = axum::http::HeaderMap::new();
-        headers.insert("X-Forwarded-For", "198.51.100.25, 192.0.2.2".parse()?);
+        headers.insert(
+            "X-Forwarded-For",
+            "203.0.113.1, 198.51.100.25, 192.0.2.2".parse()?,
+        );
+        headers.insert("X-Real-IP", "198.51.100.99".parse()?);
 
         let from_trusted = resolve_client_ip("127.0.0.1".parse()?, &headers, &nets);
         assert_eq!(from_trusted, "198.51.100.25".parse::<IpAddr>()?);
 
-        let from_untrusted = resolve_client_ip("203.0.113.9".parse()?, &headers, &nets);
+        let from_untrusted = resolve_client_ip("::ffff:203.0.113.9".parse()?, &headers, &nets);
         assert_eq!(from_untrusted, "203.0.113.9".parse::<IpAddr>()?);
+        Ok(())
+    }
+
+    #[test]
+    fn xff_fails_closed_on_malformed_hop_and_falls_back_to_valid_real_ip() -> TestResult {
+        let nets = vec!["127.0.0.1/32".parse::<IpNet>()?, "192.0.2.0/24".parse()?];
+        let peer: IpAddr = "127.0.0.1".parse()?;
+
+        // Malformed hop encountered right-to-left aborts XFF without leaking left-hand IP.
+        let mut malformed_no_real = axum::http::HeaderMap::new();
+        malformed_no_real.insert(
+            "X-Forwarded-For",
+            "198.51.100.25, not-an-ip, 192.0.2.2".parse()?,
+        );
+        assert_eq!(
+            resolve_client_ip(peer, &malformed_no_real, &nets),
+            "127.0.0.1".parse::<IpAddr>()?
+        );
+
+        // Aborted XFF falls back to a valid non-trusted X-Real-IP when present.
+        let mut malformed_with_real = malformed_no_real.clone();
+        malformed_with_real.insert("X-Real-IP", "203.0.113.7".parse()?);
+        assert_eq!(
+            resolve_client_ip(peer, &malformed_with_real, &nets),
+            "203.0.113.7".parse::<IpAddr>()?
+        );
+
+        // Absent or empty/whitespace-only XFF falls back to valid X-Real-IP, then peer IP.
+        let mut empty_xff_with_real = axum::http::HeaderMap::new();
+        empty_xff_with_real.insert("X-Forwarded-For", " , ".parse()?);
+        empty_xff_with_real.insert("X-Real-IP", "203.0.113.8".parse()?);
+        assert_eq!(
+            resolve_client_ip(peer, &empty_xff_with_real, &nets),
+            "203.0.113.8".parse::<IpAddr>()?
+        );
+
+        let mut empty_xff_empty_real = axum::http::HeaderMap::new();
+        empty_xff_empty_real.insert("X-Forwarded-For", "".parse()?);
+        empty_xff_empty_real.insert("X-Real-IP", "".parse()?);
+        assert_eq!(
+            resolve_client_ip(peer, &empty_xff_empty_real, &nets),
+            "127.0.0.1".parse::<IpAddr>()?
+        );
+
+        // Non-ASCII XFF header encountered right-to-left also fails closed.
+        let mut non_ascii_xff = axum::http::HeaderMap::new();
+        non_ascii_xff.append("X-Forwarded-For", "198.51.100.25".parse()?);
+        non_ascii_xff.append(
+            "X-Forwarded-For",
+            axum::http::HeaderValue::from_bytes(b"192.0.2.2, \xff")?,
+        );
+        assert_eq!(
+            resolve_client_ip(peer, &non_ascii_xff, &nets),
+            "127.0.0.1".parse::<IpAddr>()?
+        );
+
+        // Rightmost non-trusted hop wins before any spoofed garbage further left.
+        let mut valid_rightmost = axum::http::HeaderMap::new();
+        valid_rightmost.append("X-Forwarded-For", "not-an-ip".parse()?);
+        valid_rightmost.append("X-Forwarded-For", "198.51.100.44, 192.0.2.3".parse()?);
+        assert_eq!(
+            resolve_client_ip(peer, &valid_rightmost, &nets),
+            "198.51.100.44".parse::<IpAddr>()?
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn x_real_ip_requires_single_consistent_valid_non_trusted_ip_and_normalizes_ipv6() -> TestResult
+    {
+        let nets = vec![
+            "::ffff:127.0.0.1/128".parse::<IpNet>()?,
+            "127.0.0.1/32".parse()?,
+            "192.0.2.0/24".parse()?,
+        ];
+        let peer: IpAddr = "::ffff:127.0.0.1".parse()?;
+
+        // Trusted-only XFF falls back to valid non-trusted normalized X-Real-IP.
+        let mut trusted_xff_valid_real = axum::http::HeaderMap::new();
+        trusted_xff_valid_real.insert("X-Forwarded-For", "::ffff:192.0.2.8, 127.0.0.1".parse()?);
+        trusted_xff_valid_real.insert("X-Real-IP", "::ffff:198.51.100.10".parse()?);
+        assert_eq!(
+            resolve_client_ip(peer, &trusted_xff_valid_real, &nets),
+            "198.51.100.10".parse::<IpAddr>()?
+        );
+
+        // Trusted X-Real-IP is rejected and falls back to normalized peer IP.
+        let mut trusted_real = axum::http::HeaderMap::new();
+        trusted_real.insert("X-Real-IP", "::ffff:192.0.2.55".parse()?);
+        assert_eq!(
+            resolve_client_ip(peer, &trusted_real, &nets),
+            "127.0.0.1".parse::<IpAddr>()?
+        );
+
+        // Conflicting multiple X-Real-IP headers are rejected.
+        let mut conflicting_real = axum::http::HeaderMap::new();
+        conflicting_real.append("X-Real-IP", "198.51.100.10".parse()?);
+        conflicting_real.append("X-Real-IP", "203.0.113.50".parse()?);
+        assert_eq!(
+            resolve_client_ip(peer, &conflicting_real, &nets),
+            "127.0.0.1".parse::<IpAddr>()?
+        );
+
+        // Consistent duplicate X-Real-IP headers (even IPv4 + IPv4-mapped IPv6) are accepted.
+        let mut consistent_real = axum::http::HeaderMap::new();
+        consistent_real.append("X-Real-IP", "198.51.100.10".parse()?);
+        consistent_real.append("X-Real-IP", "::ffff:198.51.100.10".parse()?);
+        assert_eq!(
+            resolve_client_ip(peer, &consistent_real, &nets),
+            "198.51.100.10".parse::<IpAddr>()?
+        );
+
+        // Unparseable or non-ASCII X-Real-IP headers are rejected.
+        let mut invalid_real = axum::http::HeaderMap::new();
+        invalid_real.append("X-Real-IP", "198.51.100.10".parse()?);
+        invalid_real.append(
+            "X-Real-IP",
+            axum::http::HeaderValue::from_bytes(b"198.51.100.10\xff")?,
+        );
+        assert_eq!(
+            resolve_client_ip(peer, &invalid_real, &nets),
+            "127.0.0.1".parse::<IpAddr>()?
+        );
+
+        // IPv4 peer matches an IPv4-mapped IPv6 trusted proxy entry cleanly.
+        let mapped_only_nets = vec!["::ffff:192.0.2.0/120".parse::<IpNet>()?];
+        let mut mapped_headers = axum::http::HeaderMap::new();
+        mapped_headers.insert("X-Real-IP", "203.0.113.77".parse()?);
+        assert_eq!(
+            resolve_client_ip("192.0.2.15".parse()?, &mapped_headers, &mapped_only_nets),
+            "203.0.113.77".parse::<IpAddr>()?
+        );
         Ok(())
     }
 

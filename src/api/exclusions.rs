@@ -7,7 +7,7 @@ use std::str::FromStr;
 use axum::{Extension, Json, extract::State, http::StatusCode, response::IntoResponse};
 use sea_orm::{
     ActiveModelTrait, ActiveValue::Set, ColumnTrait, ConnectionTrait, EntityTrait, ExprTrait,
-    QueryFilter, QueryOrder, TransactionTrait,
+    QueryFilter, QueryOrder, QuerySelect, TransactionTrait,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -302,20 +302,37 @@ pub async fn list_exclusions(State(state): State<AppState>) -> Result<impl IntoR
         .order_by_asc(exclusion_group::Column::Name)
         .all(&state.db)
         .await?;
-    let all_entries = ExclusionEntry::find().all(&state.db).await?;
-    let all_sources = ExclusionSource::find().all(&state.db).await?;
+    let entry_rows = ExclusionEntry::find()
+        .select_only()
+        .column(exclusion_entry::Column::ExclusionGroupId)
+        .column_as(exclusion_entry::Column::Id.count(), "cnt")
+        .group_by(exclusion_entry::Column::ExclusionGroupId)
+        .into_tuple::<(Uuid, i64)>()
+        .all(&state.db)
+        .await?;
+    let source_rows = ExclusionSource::find()
+        .select_only()
+        .column(exclusion_source::Column::ExclusionGroupId)
+        .column(exclusion_source::Column::IsActive)
+        .column_as(exclusion_source::Column::Id.count(), "cnt")
+        .group_by(exclusion_source::Column::ExclusionGroupId)
+        .group_by(exclusion_source::Column::IsActive)
+        .into_tuple::<(Uuid, bool, i64)>()
+        .all(&state.db)
+        .await?;
 
-    let mut entry_counts: HashMap<Uuid, usize> = HashMap::new();
-    for entry in all_entries {
-        *entry_counts.entry(entry.exclusion_group_id).or_default() += 1;
+    let mut entry_counts: HashMap<Uuid, usize> = HashMap::with_capacity(entry_rows.len());
+    for (gid, cnt) in entry_rows {
+        entry_counts.insert(gid, usize::try_from(cnt).unwrap_or(0));
     }
 
     let mut source_counts: HashMap<Uuid, (usize, usize)> = HashMap::new();
-    for src in all_sources {
-        let pair = source_counts.entry(src.exclusion_group_id).or_default();
-        pair.0 += 1;
-        if src.is_active {
-            pair.1 += 1;
+    for (gid, is_active, cnt) in source_rows {
+        let n = usize::try_from(cnt).unwrap_or(0);
+        let pair = source_counts.entry(gid).or_default();
+        pair.0 += n;
+        if is_active {
+            pair.1 += n;
         }
     }
 
@@ -547,25 +564,34 @@ async fn build_updated_exclusion_model(
         None => existing.source_url.clone(),
     };
     let has_remote = next_url.is_some() || has_active_sources;
-    let interval = if payload.refresh_interval_seconds.is_some() || url_updated {
-        let interval = validate_optional_interval(
-            payload
-                .refresh_interval_seconds
-                .or(existing.refresh_interval_seconds),
-            has_remote,
-        )?;
-        active.refresh_interval_seconds = Set(interval);
-        interval
-    } else {
-        existing.refresh_interval_seconds
-    };
+    let existing_valid_interval = existing
+        .refresh_interval_seconds
+        .filter(|&secs| secs >= MIN_EXCLUSION_REFRESH_SECONDS);
+    let needs_default_interval = has_remote && existing_valid_interval.is_none();
+    let interval =
+        if payload.refresh_interval_seconds.is_some() || url_updated || needs_default_interval {
+            let candidate = payload.refresh_interval_seconds.or(if has_remote {
+                existing_valid_interval
+            } else {
+                existing.refresh_interval_seconds
+            });
+            let interval = validate_optional_interval(candidate, has_remote)?;
+            active.refresh_interval_seconds = Set(interval);
+            interval
+        } else {
+            existing.refresh_interval_seconds
+        };
     let remove_snapshot = next_url.is_none() && existing.source_url.is_some();
     if next_url != existing.source_url {
         active.etag = Set(None);
         active.last_modified = Set(None);
     }
     let now = crate::timestamps::now_utc();
-    if payload.refresh_interval_seconds.is_some() || payload.is_active.is_some() || url_updated {
+    if payload.refresh_interval_seconds.is_some()
+        || payload.is_active.is_some()
+        || url_updated
+        || needs_default_interval
+    {
         active.next_refresh_at = Set(sync::next_scheduled_refresh(
             payload.is_active.unwrap_or(existing.is_active) && has_remote,
             interval,
@@ -677,7 +703,9 @@ async fn ensure_group_refresh_scheduled<C: ConnectionTrait>(
     group: exclusion_group::Model,
     now: time::PrimitiveDateTime,
 ) -> Result<(), AppError> {
-    let needs_interval = group.refresh_interval_seconds.is_none();
+    let needs_interval = group
+        .refresh_interval_seconds
+        .is_none_or(|secs| secs < MIN_EXCLUSION_REFRESH_SECONDS);
     let needs_next_refresh = group.is_active && group.next_refresh_at.is_none();
     if needs_interval || needs_next_refresh {
         let mut active_grp: exclusion_group::ActiveModel = group.into();
@@ -1037,35 +1065,16 @@ pub async fn add_exclusion_entries(
         .await?
         .ok_or(AppError::NotFound)?;
 
-    let mut raw_candidates = Vec::new();
-    for item in &payload.domains {
-        for part in item.split(['\n', ',', ';', ' ', '\t']) {
-            let trimmed = part.trim();
-            if !trimmed.is_empty() {
-                raw_candidates.push(trimmed.to_owned());
-            }
-        }
-    }
-    if let Some(single) = payload.domain.as_deref() {
-        for part in single.split(['\n', ',', ';', ' ', '\t']) {
-            let trimmed = part.trim();
-            if !trimmed.is_empty() {
-                raw_candidates.push(trimmed.to_owned());
-            }
-        }
-    }
-    if raw_candidates.is_empty() {
-        return Err(AppError::InvalidInput(
-            "provide at least one domain in domains or domain".to_owned(),
-        ));
-    }
+    let raw_candidates = collect_exclusion_candidates(&payload)?;
 
     let existing_domains: HashSet<String> = ExclusionEntry::find()
+        .select_only()
+        .column(exclusion_entry::Column::Domain)
         .filter(exclusion_entry::Column::ExclusionGroupId.eq(id))
+        .into_tuple::<String>()
         .all(&state.db)
         .await?
         .into_iter()
-        .map(|e| e.domain)
         .collect();
 
     let comment = payload
@@ -1137,6 +1146,31 @@ pub async fn add_exclusion_entries(
             "entries": added,
         })),
     ))
+}
+
+fn collect_exclusion_candidates(
+    payload: &BulkAddExclusionEntriesPayload,
+) -> Result<Vec<String>, AppError> {
+    let mut raw_candidates = Vec::new();
+    for item in payload
+        .domains
+        .iter()
+        .map(String::as_str)
+        .chain(payload.domain.as_deref())
+    {
+        for part in item.split(['\n', ',', ';', ' ', '\t']) {
+            let trimmed = part.trim();
+            if !trimmed.is_empty() {
+                raw_candidates.push(trimmed.to_owned());
+            }
+        }
+    }
+    if raw_candidates.is_empty() {
+        return Err(AppError::InvalidInput(
+            "provide at least one domain in domains or domain".to_owned(),
+        ));
+    }
+    Ok(raw_candidates)
 }
 
 /// `DELETE /api/exclusions/{id}/entries/{entry_id}` — deletes an exclusion entry (Master-only).
@@ -1357,7 +1391,7 @@ fn validate_optional_interval(
     has_remote: bool,
 ) -> Result<Option<i32>, AppError> {
     let Some(val) = interval else {
-        return Ok(has_remote.then_some(3600));
+        return Ok(has_remote.then_some(DEFAULT_EXCLUSION_REFRESH_SECONDS));
     };
     if val == 0 && !has_remote {
         return Ok(None);

@@ -18,8 +18,8 @@ use uuid::Uuid;
 use simply_dns_list::config::{RuntimeConfig, TrustedProxies, parse_trusted_proxies};
 use simply_dns_list::crypto::{SecretCipher, canonical_v1_payload, compute_signature, sha256_hex};
 use simply_dns_list::entities::{
-    api_key,
-    prelude::{ApiKey, AuditLog},
+    api_key, exclusion_group,
+    prelude::{ApiKey, AuditLog, ExclusionGroup},
 };
 use simply_dns_list::master::{MasterPin, MasterPinError};
 use simply_dns_list::state::AppState;
@@ -87,14 +87,14 @@ impl RbacHarness {
         }
     }
 
-    async fn signed_with_peer(
+    async fn signed_with_headers(
         &self,
         creds: (&str, &str),
         http_method: Method,
         uri: &str,
         body: Option<Value>,
         peer_ip: Ipv4Addr,
-        xff: Option<&str>,
+        extra_headers: &[(&str, &str)],
     ) -> (StatusCode, Value) {
         let (key, secret) = creds;
         let raw_bytes = match body {
@@ -115,8 +115,8 @@ impl RbacHarness {
             .header("X-Timestamp", ts)
             .header("X-Signature-256", sig)
             .extension(ConnectInfo(SocketAddr::new(IpAddr::V4(peer_ip), 44_000)));
-        if let Some(forwarded) = xff {
-            builder = builder.header("X-Forwarded-For", forwarded);
+        for (name, value) in extra_headers {
+            builder = builder.header(*name, *value);
         }
         if !raw_bytes.is_empty() {
             builder = builder.header("Content-Type", "application/json");
@@ -124,6 +124,34 @@ impl RbacHarness {
 
         self.send_raw(builder.body(Body::from(raw_bytes)).expect("request"))
             .await
+    }
+
+    async fn signed_with_peer(
+        &self,
+        creds: (&str, &str),
+        http_method: Method,
+        uri: &str,
+        body: Option<Value>,
+        peer_ip: Ipv4Addr,
+        xff: Option<&str>,
+    ) -> (StatusCode, Value) {
+        match xff {
+            Some(forwarded) => {
+                self.signed_with_headers(
+                    creds,
+                    http_method,
+                    uri,
+                    body,
+                    peer_ip,
+                    &[("X-Forwarded-For", forwarded)],
+                )
+                .await
+            }
+            None => {
+                self.signed_with_headers(creds, http_method, uri, body, peer_ip, &[])
+                    .await
+            }
+        }
     }
 
     async fn signed(
@@ -2801,4 +2829,408 @@ async fn verify_squid_routes_and_headers(
             .await,
         StatusCode::BAD_REQUEST
     );
+}
+
+fn assert_key_metadata_without_secrets(record: &Value, expected_count: u64) {
+    assert_eq!(record["owned_endpoint_count"], expected_count);
+    assert!(record.get("api_key").is_none());
+    assert!(record.get("signing_secret").is_none());
+}
+
+async fn setup_daughter_with_two_endpoints(harness: &RbacHarness) -> (String, String, String) {
+    let (group, _) = seed_two_groups(harness).await;
+    let (status, daughter) = harness
+        .signed(
+            MASTER_KEY,
+            MASTER_SECRET,
+            Method::POST,
+            "/api/keys",
+            Some(json!({
+                "name": "Counted Daughter",
+                "permissions": [{"list_group_id": group, "can_manage_sources": false, "can_export": true}]
+            })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED);
+    assert_eq!(daughter["owned_endpoint_count"], 0);
+    let daughter_id = daughter["id"].as_str().expect("daughter id").to_owned();
+    let d_key = daughter["api_key"].as_str().expect("api_key").to_owned();
+    let d_secret = daughter["signing_secret"]
+        .as_str()
+        .expect("signing_secret")
+        .to_owned();
+
+    let (_, master_ep) = harness
+        .signed(
+            MASTER_KEY,
+            MASTER_SECRET,
+            Method::POST,
+            "/api/endpoints",
+            Some(json!({"name": "Master Owned", "group_ids": [group]})),
+        )
+        .await;
+    let master_ep_id = master_ep["id"].as_str().expect("ep id").to_owned();
+    assert_eq!(
+        harness
+            .signed(
+                &d_key,
+                &d_secret,
+                Method::POST,
+                "/api/endpoints",
+                Some(json!({"name": "Daughter Owned", "group_ids": [group]})),
+            )
+            .await
+            .0,
+        StatusCode::CREATED
+    );
+    assert_eq!(
+        harness
+            .signed(
+                MASTER_KEY,
+                MASTER_SECRET,
+                Method::PUT,
+                &format!("/api/endpoints/{master_ep_id}/owner"),
+                Some(json!({"owner_key_id": daughter_id})),
+            )
+            .await
+            .0,
+        StatusCode::OK
+    );
+    (daughter_id, d_key, d_secret)
+}
+
+#[tokio::test]
+async fn key_metadata_reports_exact_owned_endpoint_count_and_separates_secrets() {
+    let harness = RbacHarness::new(15, "").await;
+    let (daughter_id, d_key, d_secret) = setup_daughter_with_two_endpoints(&harness).await;
+
+    let (status, me) = harness
+        .signed(&d_key, &d_secret, Method::GET, "/api/auth/me", None)
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_key_metadata_without_secrets(&me, 2);
+
+    let (status, list) = harness
+        .signed(MASTER_KEY, MASTER_SECRET, Method::GET, "/api/keys", None)
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    let listed = list
+        .as_array()
+        .expect("keys array")
+        .iter()
+        .find(|item| item["id"] == daughter_id)
+        .expect("daughter in list");
+    assert_key_metadata_without_secrets(listed, 2);
+
+    for method in [Method::PUT, Method::PATCH] {
+        let (status, updated) = harness
+            .signed(
+                MASTER_KEY,
+                MASTER_SECRET,
+                method,
+                &format!("/api/keys/{daughter_id}"),
+                Some(json!({"name": "Counted Daughter Updated"})),
+            )
+            .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_key_metadata_without_secrets(&updated, 2);
+    }
+
+    assert_eq!(
+        harness
+            .signed(&d_key, &d_secret, Method::GET, "/api/keys", None)
+            .await
+            .0,
+        StatusCode::FORBIDDEN
+    );
+    let (status, rotated) = harness
+        .signed(
+            MASTER_KEY,
+            MASTER_SECRET,
+            Method::POST,
+            &format!("/api/keys/{daughter_id}/rotate"),
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(rotated["owned_endpoint_count"], 2);
+    assert_ne!(rotated["api_key"].as_str(), Some(d_key.as_str()));
+    assert_ne!(rotated["signing_secret"].as_str(), Some(d_secret.as_str()));
+}
+
+#[tokio::test]
+async fn trusted_proxy_client_ip_resolution_fails_closed_for_bound_ips_and_audit_logs() {
+    struct ProxyCase<'a> {
+        label: &'a str,
+        peer: Ipv4Addr,
+        headers: &'a [(&'a str, &'a str)],
+        expected: StatusCode,
+    }
+
+    let harness = RbacHarness::new(15, "192.0.2.0/24").await;
+    let trusted_peer = Ipv4Addr::new(192, 0, 2, 10);
+    let untrusted_peer = Ipv4Addr::new(203, 0, 113, 9);
+
+    let (status, daughter) = harness
+        .signed(
+            MASTER_KEY,
+            MASTER_SECRET,
+            Method::POST,
+            "/api/keys",
+            Some(json!({"name": "Bound Proxy Daughter", "bound_ips": "198.51.100.25/32"})),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED);
+    let daughter_id = daughter["id"].as_str().expect("daughter id").to_owned();
+    let d_key = daughter["api_key"].as_str().expect("api_key").to_owned();
+    let d_secret = daughter["signing_secret"]
+        .as_str()
+        .expect("signing_secret")
+        .to_owned();
+
+    let cases = [
+        ProxyCase {
+            label: "malformed right-to-left XFF aborts without leaking left hop",
+            peer: trusted_peer,
+            headers: &[("X-Forwarded-For", "198.51.100.25, not-an-ip, 192.0.2.2")],
+            expected: StatusCode::FORBIDDEN,
+        },
+        ProxyCase {
+            label: "aborted XFF falls back to valid non-trusted X-Real-IP",
+            peer: trusted_peer,
+            headers: &[
+                ("X-Forwarded-For", "198.51.100.25, not-an-ip, 192.0.2.2"),
+                ("X-Real-IP", "198.51.100.25"),
+            ],
+            expected: StatusCode::OK,
+        },
+        ProxyCase {
+            label: "conflicting X-Real-IP headers on trusted-only XFF fail closed",
+            peer: trusted_peer,
+            headers: &[
+                ("X-Forwarded-For", "192.0.2.5"),
+                ("X-Real-IP", "198.51.100.25"),
+                ("X-Real-IP", "203.0.113.50"),
+            ],
+            expected: StatusCode::FORBIDDEN,
+        },
+        ProxyCase {
+            label: "untrusted peer ignores XFF and X-Real-IP",
+            peer: untrusted_peer,
+            headers: &[
+                ("X-Forwarded-For", "198.51.100.25"),
+                ("X-Real-IP", "198.51.100.25"),
+            ],
+            expected: StatusCode::FORBIDDEN,
+        },
+    ];
+    for case in cases {
+        let (actual, _) = harness
+            .signed_with_headers(
+                (&d_key, &d_secret),
+                Method::GET,
+                "/api/auth/me",
+                None,
+                case.peer,
+                case.headers,
+            )
+            .await;
+        assert_eq!(actual, case.expected, "{}", case.label);
+    }
+
+    let (status, _) = harness
+        .signed_with_headers(
+            (MASTER_KEY, MASTER_SECRET),
+            Method::PUT,
+            &format!("/api/keys/{daughter_id}"),
+            Some(json!({"name": "Bound Proxy Daughter 2"})),
+            trusted_peer,
+            &[
+                ("X-Forwarded-For", "198.51.100.25, not-an-ip"),
+                ("X-Real-IP", "203.0.113.40"),
+            ],
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    let (status, logs) = harness
+        .signed(
+            MASTER_KEY,
+            MASTER_SECRET,
+            Method::GET,
+            "/api/audit-logs?action_exact=KEY_UPDATE",
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    let latest = logs.as_array().expect("audit logs").first().expect("entry");
+    assert_eq!(latest["client_ip"], "203.0.113.40");
+}
+
+#[tokio::test]
+async fn exclusion_update_validates_interval_for_active_child_sources_and_defaults_unset() {
+    let harness = RbacHarness::new(15, "").await;
+
+    let (status, grp) = harness
+        .signed(
+            MASTER_KEY,
+            MASTER_SECRET,
+            Method::POST,
+            "/api/exclusions",
+            Some(json!({"name": "interval-policy-check"})),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED);
+    assert!(grp["refresh_interval_seconds"].is_null());
+    let grp_id = grp["id"].as_str().expect("group id").to_owned();
+
+    // Without legacy source_url or active child sources, 0 clears the scheduled interval.
+    let (status, cleared) = harness
+        .signed(
+            MASTER_KEY,
+            MASTER_SECRET,
+            Method::PUT,
+            &format!("/api/exclusions/{grp_id}"),
+            Some(json!({"refresh_interval_seconds": 0})),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(cleared["refresh_interval_seconds"].is_null());
+
+    // Attach an active child exclusion_source.
+    let (status, src) = harness
+        .signed(
+            MASTER_KEY,
+            MASTER_SECRET,
+            Method::POST,
+            &format!("/api/exclusions/{grp_id}/sources"),
+            Some(json!({
+                "name": "active-remote-allowlist",
+                "source_url": "https://feeds.example.org/allow.txt",
+                "is_active": true
+            })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED);
+    let src_id = src["id"].as_str().expect("source id").to_owned();
+
+    // Active child source rejects intervals < 60 (including 0) fail-closed.
+    for invalid_interval in [0, 59] {
+        let (status, err_body) = harness
+            .signed(
+                MASTER_KEY,
+                MASTER_SECRET,
+                Method::PUT,
+                &format!("/api/exclusions/{grp_id}"),
+                Some(json!({"refresh_interval_seconds": invalid_interval})),
+            )
+            .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert!(err_body["error"].as_str().is_some());
+    }
+
+    // Omitting refresh_interval_seconds preserves the schedule (3600).
+    let (status, preserved) = harness
+        .signed(
+            MASTER_KEY,
+            MASTER_SECRET,
+            Method::PUT,
+            &format!("/api/exclusions/{grp_id}"),
+            Some(json!({"name": "interval-policy-renamed"})),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(preserved["refresh_interval_seconds"], 3600);
+
+    // Supplying >= 60 updates the schedule cleanly.
+    let (status, updated) = harness
+        .signed(
+            MASTER_KEY,
+            MASTER_SECRET,
+            Method::PUT,
+            &format!("/api/exclusions/{grp_id}"),
+            Some(json!({"refresh_interval_seconds": 120})),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(updated["refresh_interval_seconds"], 120);
+
+    // Deactivating the child source allows 0 to clear the scheduled interval again.
+    let (status, _) = harness
+        .signed(
+            MASTER_KEY,
+            MASTER_SECRET,
+            Method::PUT,
+            &format!("/api/exclusion-sources/{src_id}"),
+            Some(json!({"is_active": false})),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK);
+
+    let (status, cleared_again) = harness
+        .signed(
+            MASTER_KEY,
+            MASTER_SECRET,
+            Method::PUT,
+            &format!("/api/exclusions/{grp_id}"),
+            Some(json!({"refresh_interval_seconds": 0})),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(cleared_again["refresh_interval_seconds"].is_null());
+}
+
+#[tokio::test]
+async fn exclusion_update_defaults_legacy_zero_interval_when_active_source_exists() {
+    let harness = RbacHarness::new(15, "").await;
+    let (status, grp) = harness
+        .signed(
+            MASTER_KEY,
+            MASTER_SECRET,
+            Method::POST,
+            "/api/exclusions",
+            Some(json!({"name": "legacy-zero-interval"})),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED);
+    let grp_id = grp["id"].as_str().expect("group id").to_owned();
+    let grp_uuid = Uuid::parse_str(&grp_id).expect("valid group uuid");
+
+    let (status, _) = harness
+        .signed(
+            MASTER_KEY,
+            MASTER_SECRET,
+            Method::POST,
+            &format!("/api/exclusions/{grp_id}/sources"),
+            Some(json!({
+                "name": "active-remote-allowlist",
+                "source_url": "https://feeds.example.org/allow.txt",
+                "is_active": true
+            })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED);
+
+    let grp_row = ExclusionGroup::find_by_id(grp_uuid)
+        .one(&harness.state.db)
+        .await
+        .expect("query group")
+        .expect("group exists");
+    let mut grp_active: exclusion_group::ActiveModel = grp_row.into();
+    grp_active.refresh_interval_seconds = Set(Some(0));
+    grp_active
+        .update(&harness.state.db)
+        .await
+        .expect("set legacy zero");
+
+    let (status, defaulted_from_zero) = harness
+        .signed(
+            MASTER_KEY,
+            MASTER_SECRET,
+            Method::PUT,
+            &format!("/api/exclusions/{grp_id}"),
+            Some(json!({"name": "legacy-zero-interval-updated"})),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(defaulted_from_zero["refresh_interval_seconds"], 3600);
 }

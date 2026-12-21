@@ -119,7 +119,7 @@ pub(super) fn render_acl(
     Ok(RenderedFeed {
         format,
         etag: feed_etag(meta.endpoint_id, format, variant, body.as_bytes()),
-        body,
+        body: axum::body::Bytes::from(body),
         archive: None,
         gzip_body,
         last_modified,
@@ -160,7 +160,7 @@ pub(crate) fn render_squidguard<'a>(
     Ok(RenderedFeed {
         format,
         etag: feed_etag(meta.endpoint_id, format, variant, &archive),
-        body,
+        body: axum::body::Bytes::from(body),
         archive: Some(archive.into()),
         gzip_body: None,
         last_modified,
@@ -271,7 +271,7 @@ mod tests {
         ];
         let bare = render_feed(&domains, &exclusions, OutputFormat::Squid, &metadata())?;
         assert_eq!(
-            bare.body.lines().collect::<Vec<_>>(),
+            bare.body_str().lines().collect::<Vec<_>>(),
             [
                 "example.com",
                 "z.a.example.net",
@@ -295,9 +295,9 @@ mod tests {
         let native = render_feed(&domains, &exclusions, OutputFormat::SquidDot, &metadata())?;
         assert_eq!(dotted.body, native.body);
         assert!(
-            bare.body
+            bare.body_str()
                 .lines()
-                .zip(dotted.body.lines())
+                .zip(dotted.body_str().lines())
                 .all(|(bare, dot)| dot.strip_prefix('.') == Some(bare))
         );
         assert_ne!(bare.etag, dotted.etag);

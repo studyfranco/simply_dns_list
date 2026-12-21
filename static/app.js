@@ -113,9 +113,9 @@ function normalizeBasePath(raw) {
   const trimmed = (raw || '').trim();
   if (!trimmed) return '';
   let clean = '/' + trimmed.replace(/^\/+/, '').replace(/\/+$/, '');
-  if (clean === '/api') return '';
+  if (clean === '/' || clean === '/api') return '';
   if (clean.endsWith('/api')) clean = clean.slice(0, -4);
-  return clean;
+  return clean === '/' ? '' : clean;
 }
 
 function deriveRequestBase() {
@@ -150,24 +150,72 @@ const Session = {
   isSet() { return Boolean(this.apiKey && this.signingSecret); },
 };
 
+const REPLAY_TS_STORAGE = 'sdl_sig_timestamps';
+const REPLAY_TS_TTL_SEC = 610;
 const _sigTimestamps = new Map();
+let _serverClockOffsetSec = 0;
+
+function loadPersistedSigTimestamps() {
+  try {
+    const raw = sessionStorage.getItem(REPLAY_TS_STORAGE);
+    if (!raw) return;
+    const parsed = JSON.parse(raw);
+    if (!Array.isArray(parsed)) return;
+    const cutoff = Math.floor(Date.now() / 1000) - REPLAY_TS_TTL_SEC;
+    for (const entry of parsed) {
+      if (Array.isArray(entry) && typeof entry[0] === 'string' && Number.isFinite(entry[1]) && entry[1] >= cutoff) {
+        _sigTimestamps.set(entry[0], Math.trunc(entry[1]));
+      }
+    }
+  } catch {
+    // Ignore storage parse/access errors
+  }
+}
+
+function persistSigTimestamps() {
+  try {
+    const cutoff = Math.floor(Date.now() / 1000) + _serverClockOffsetSec - REPLAY_TS_TTL_SEC;
+    const entries = [];
+    for (const [k, v] of _sigTimestamps.entries()) {
+      if (v >= cutoff) entries.push([k, v]);
+    }
+    sessionStorage.setItem(REPLAY_TS_STORAGE, JSON.stringify(entries.slice(-256)));
+  } catch {
+    // Ignore storage quota/access errors
+  }
+}
+
+function syncServerClockOffset(response) {
+  const dateHeader = response && response.headers ? response.headers.get('date') : null;
+  if (!dateHeader) return;
+  const parsedMs = Date.parse(dateHeader);
+  if (!Number.isFinite(parsedMs)) return;
+  const localSec = Math.floor(Date.now() / 1000);
+  const serverSec = Math.floor(parsedMs / 1000);
+  const delta = serverSec - localSec;
+  _serverClockOffsetSec = Math.abs(delta) > 5 ? delta : 0;
+}
+
+loadPersistedSigTimestamps();
 
 async function apiCall(method, path, bodyObj, isRetry = false) {
   const body = bodyObj !== undefined ? JSON.stringify(bodyObj) : '';
   const signingBase = Session.apiBaseOverride;
   const signTarget = `${signingBase}${path}`;
 
-  let nowSec = Math.floor(Date.now() / 1000);
-  const sigKey = `${method}\n${signTarget}\n${body}`;
+  let nowSec = Math.floor(Date.now() / 1000) + _serverClockOffsetSec;
+  const sigKey = `${Session.apiKey}\n${method}\n${signTarget}\n${body}`;
   const prevSec = _sigTimestamps.get(sigKey) || 0;
   if (nowSec <= prevSec) {
     nowSec = prevSec + 1;
   }
+  _sigTimestamps.delete(sigKey);
   _sigTimestamps.set(sigKey, nowSec);
   if (_sigTimestamps.size > 256) {
     const oldest = _sigTimestamps.keys().next().value;
     _sigTimestamps.delete(oldest);
   }
+  persistSigTimestamps();
 
   const timestamp = String(nowSec);
   const signature = await hmacSign(Session.signingSecret, method, signTarget, timestamp, body);
@@ -187,6 +235,7 @@ async function apiCall(method, path, bodyObj, isRetry = false) {
     headers,
     body: bodyObj !== undefined ? body : undefined,
   });
+  syncServerClockOffset(response);
 
   if (response.status === 204) return null;
   const text = await response.text();
@@ -199,11 +248,19 @@ async function apiCall(method, path, bodyObj, isRetry = false) {
 
   if (!response.ok) {
     const errMsg = (json && json.error) || `HTTP ${response.status}`;
-    if (
-      response.status === 401 &&
-      !isRetry &&
-      (errMsg.includes('timestamp') || (method === 'GET' && errMsg.includes('already been used')))
-    ) {
+    const isTimestampErr = errMsg.includes('timestamp');
+    const isReplayErr = (method === 'GET' || method === 'HEAD') && errMsg.includes('already been used');
+    if (response.status === 401 && !isRetry && (isTimestampErr || isReplayErr)) {
+      if (isTimestampErr) {
+        const serverNowApprox = Math.floor(Date.now() / 1000) + _serverClockOffsetSec;
+        for (const [k, v] of _sigTimestamps.entries()) {
+          if (Math.abs(serverNowApprox - v) > 250) {
+            _sigTimestamps.delete(k);
+          }
+        }
+        _sigTimestamps.delete(sigKey);
+        persistSigTimestamps();
+      }
       await new Promise((resolve) => setTimeout(resolve, 1100));
       return apiCall(method, path, bodyObj, true);
     }
@@ -243,31 +300,51 @@ function hideError(id) {
 function showToast(message, kind = 'success') {
   const container = el('toast-container');
   if (!container) return;
+  while (container.children.length >= 5) {
+    container.firstElementChild.remove();
+  }
   const node = document.createElement('div');
-  node.className = `toast toast-${kind === 'error' ? 'error' : 'success'}`;
+  const isError = kind === 'error';
+  node.className = `toast toast-${isError ? 'error' : 'success'}`;
+  node.setAttribute('role', isError ? 'alert' : 'status');
   node.textContent = message;
-  container.appendChild(node);
-  requestAnimationFrame(() => node.classList.add('visible'));
-  setTimeout(() => {
+  let dismissed = false;
+  const dismiss = () => {
+    if (dismissed) return;
+    dismissed = true;
     node.classList.remove('visible');
     setTimeout(() => node.remove(), 280);
-  }, 3800);
+  };
+  node.addEventListener('click', dismiss);
+  container.appendChild(node);
+  requestAnimationFrame(() => requestAnimationFrame(() => node.classList.add('visible')));
+  setTimeout(dismiss, 3800);
+}
+
+function copyViaFallbackTextarea(text) {
+  const area = document.createElement('textarea');
+  area.value = text;
+  area.setAttribute('readonly', '');
+  area.classList.add('clipboard-fallback');
+  document.body.appendChild(area);
+  area.focus();
+  area.select();
+  const ok = document.execCommand('copy');
+  area.remove();
+  if (!ok) throw new Error('execCommand copy failed');
 }
 
 async function copyText(text, triggerBtn) {
   if (!text) return;
   try {
     if (navigator.clipboard && window.isSecureContext) {
-      await navigator.clipboard.writeText(text);
+      try {
+        await navigator.clipboard.writeText(text);
+      } catch {
+        copyViaFallbackTextarea(text);
+      }
     } else {
-      const area = document.createElement('textarea');
-      area.value = text;
-      area.classList.add('clipboard-fallback');
-      document.body.appendChild(area);
-      area.focus();
-      area.select();
-      document.execCommand('copy');
-      area.remove();
+      copyViaFallbackTextarea(text);
     }
     if (triggerBtn) {
       const prev = triggerBtn.textContent;
@@ -382,6 +459,7 @@ let selectedGroupId = null;
 let selectedGroupDetail = null;
 
 let exclusionsCache = [];
+let editingExclusionGroup = null;
 let selectedExclusionId = null;
 let selectedExclusionEntries = [];
 let selectedExclusionSources = [];
@@ -475,16 +553,42 @@ async function loadActiveTabData(tabName) {
   }
 }
 
+let loginInFlight = false;
+
 async function tryLogin(apiKey, signingSecret) {
+  if (loginInFlight) return;
+  if (!apiKey || !signingSecret) {
+    Session.clear();
+    me = null;
+    showError('login-error', 'Enter both API Key and Signing Secret.');
+    return;
+  }
+
+  loginInFlight = true;
+  const submitBtn = el('login-form').querySelector('button[type="submit"]');
+  if (submitBtn) submitBtn.disabled = true;
   Session.set(apiKey, signingSecret);
   hideError('login-error');
+
   try {
     me = await apiCall('GET', '/api/auth/me');
+  } catch (err) {
+    Session.clear();
+    me = null;
+    showError('login-error', `Authentication failed: ${err.message}`);
+    if (submitBtn) submitBtn.disabled = false;
+    loginInFlight = false;
+    return;
+  }
+
+  try {
     el('login-screen').classList.add('hidden');
+    el('login-screen').setAttribute('aria-hidden', 'true');
     el('dashboard-container').classList.remove('hidden');
+    el('dashboard-container').removeAttribute('aria-hidden');
     renderIdentity();
     activateTab('groups');
-    await Promise.all([
+    const results = await Promise.allSettled([
       loadGroups(),
       loadExclusions(),
       loadEndpoints(),
@@ -492,10 +596,13 @@ async function tryLogin(apiKey, signingSecret) {
       me.is_master ? loadSettings() : Promise.resolve(),
     ]);
     populateSyncGroupFilter();
-  } catch (err) {
-    Session.clear();
-    me = null;
-    showError('login-error', `Authentication failed: ${err.message}`);
+    const failed = results.find((r) => r.status === 'rejected');
+    if (failed) {
+      showToast(`Partial dashboard load error: ${failed.reason?.message || 'request failed'}`, 'error');
+    }
+  } finally {
+    if (submitBtn) submitBtn.disabled = false;
+    loginInFlight = false;
   }
 }
 
@@ -506,15 +613,38 @@ function logout() {
   selectedGroupId = null;
   selectedGroupDetail = null;
   exclusionsCache = [];
+  editingExclusionGroup = null;
   selectedExclusionId = null;
   selectedExclusionEntries = [];
+  selectedExclusionSources = [];
   endpointsCache = [];
   issuedFeedTokens.clear();
   keysCache = [];
+  previewEndpointTarget = null;
+  syncOffset = 0;
+  syncHasMore = false;
+  auditOffset = 0;
+  auditHasMore = false;
 
   closeAllModals();
+  el('selected-group-card').classList.add('hidden');
+  el('selected-exclusion-sources-card').classList.add('hidden');
+  el('selected-exclusion-card').classList.add('hidden');
+  el('groups-body').innerHTML = '';
+  el('sources-body').innerHTML = '';
+  el('exclusions-body').innerHTML = '';
+  el('exclusion-sources-body').innerHTML = '';
+  el('exclusion-entries-body').innerHTML = '';
+  el('endpoints-body').innerHTML = '';
+  el('sync-logs-body').innerHTML = '';
+  el('keys-body').innerHTML = '';
+  el('settings-grid').innerHTML = '';
+  el('audit-logs-body').innerHTML = '';
+
   el('dashboard-container').classList.add('hidden');
+  el('dashboard-container').setAttribute('aria-hidden', 'true');
   el('login-screen').classList.remove('hidden');
+  el('login-screen').removeAttribute('aria-hidden');
   el('login-api-key').value = '';
   el('login-signing-secret').value = '';
   hideError('login-error');
@@ -666,7 +796,9 @@ async function loadSelectedGroupDetail(groupId) {
     return;
   }
   try {
-    selectedGroupDetail = await apiCall('GET', `/api/groups/${groupId}`);
+    const detail = await apiCall('GET', `/api/groups/${groupId}`);
+    if (selectedGroupId !== groupId) return;
+    selectedGroupDetail = detail;
     renderSelectedGroupSources();
   } catch (err) {
     showToast(`Failed to load group sources: ${err.message}`, 'error');
@@ -941,11 +1073,16 @@ function sourceOutboundFields(isManual) {
   const userAgent = el('sm-user-agent').value.trim();
   const fields = {};
   if (rawHeaders) {
+    let parsed;
     try {
-      fields.outbound_headers = JSON.parse(rawHeaders);
+      parsed = JSON.parse(rawHeaders);
     } catch {
       throw new Error('Outbound Headers must be a JSON object.');
     }
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+      throw new Error('Outbound Headers must be a JSON object.');
+    }
+    fields.outbound_headers = parsed;
   }
   if (el('sm-clear-ua').checked) fields.user_agent = '';
   else if (userAgent) fields.user_agent = userAgent;
@@ -1035,6 +1172,11 @@ async function submitSourceForm(event) {
   const sourceId = el('sm-source-id').value;
   const kind = el('sm-kind').value;
   const isManual = kind === 'MANUAL';
+
+  if (!sourceId && !isManual && !el('sm-url').value.trim()) {
+    showError('sm-error', 'Enter a Remote Feed URL.');
+    return;
+  }
 
   try {
     if (sourceId) {
@@ -1221,6 +1363,7 @@ async function loadSelectedExclusionEntries(exclusionId) {
   }
   try {
     const detail = await apiCall('GET', `/api/exclusions/${exclusionId}`);
+    if (selectedExclusionId !== exclusionId) return;
     selectedExclusionEntries = detail.entries || [];
     selectedExclusionSources = detail.sources || [];
 
@@ -1490,6 +1633,7 @@ function renderFilteredExclusionEntries() {
 }
 
 function openExclusionModal(existing) {
+  editingExclusionGroup = existing || null;
   hideError('xm-error');
   hideError('xm-test-error');
   el('xm-test-panel').classList.add('hidden');
@@ -1504,13 +1648,15 @@ function openExclusionModal(existing) {
     ? 'Leave blank to keep the configured URL' : 'https://feeds.example.org/allowlist.txt';
   el('xm-clear-url').checked = false;
   el('xm-clear-url-group').classList.toggle('hidden', !existing?.has_source_url);
-  const interval = String(existing && existing.refresh_interval_seconds ? existing.refresh_interval_seconds : 3600);
+  const existingInterval = existing ? Number(existing.refresh_interval_seconds) : NaN;
+  const interval = String(Number.isFinite(existingInterval) && existingInterval >= 60 ? existingInterval : 3600);
   el('xm-interval-seconds').value = interval;
   el('xm-interval-preset').value = PRESET_SECONDS.has(interval) ? interval : 'custom';
   el('exclusion-modal').classList.remove('hidden');
 }
 
 function closeExclusionModal() {
+  editingExclusionGroup = null;
   el('exclusion-modal').classList.add('hidden');
 }
 
@@ -1560,9 +1706,25 @@ async function submitExclusionForm(event) {
   const urlVal = el('xm-url').value.trim();
   const rawInterval = parseInt(el('xm-interval-seconds').value, 10);
   const clearUrl = el('xm-clear-url').checked;
-  const hasUrl = !clearUrl && (urlVal || !el('xm-clear-url-group').classList.contains('hidden'));
+  const existing = id
+    ? ((editingExclusionGroup && editingExclusionGroup.id === id)
+        ? editingExclusionGroup
+        : exclusionsCache.find((x) => x.id === id))
+    : null;
+  const hasUrl = !clearUrl && (Boolean(urlVal) || !el('xm-clear-url-group').classList.contains('hidden'));
+  const hasChildSources = Boolean(
+    existing && (
+      (Number(existing.active_source_count) || 0) > 0 ||
+      (Number(existing.source_count) || 0) > 0 ||
+      (existing.id === selectedExclusionId && selectedExclusionSources.length > 0)
+    )
+  );
+  const hasExistingInterval = Boolean(
+    !clearUrl && existing && Number(existing.refresh_interval_seconds) > 0
+  );
+  const hasRemote = hasUrl || hasChildSources || hasExistingInterval;
 
-  if (hasUrl && (!Number.isFinite(rawInterval) || rawInterval < 60)) {
+  if (hasRemote && (!Number.isFinite(rawInterval) || rawInterval < 60)) {
     showError('xm-error', 'Remote refresh interval must be at least 60 seconds.');
     return;
   }
@@ -1574,7 +1736,7 @@ async function submitExclusionForm(event) {
         description: el('xm-description').value.trim(),
         is_global: el('xm-global').checked,
         source_url: clearUrl ? '' : urlVal || undefined,
-        refresh_interval_seconds: hasUrl ? rawInterval : 0,
+        refresh_interval_seconds: hasRemote ? rawInterval : 0,
       });
       showToast('Exclusion list updated', 'success');
     } else {
@@ -1727,7 +1889,7 @@ function renderEndpointsTable() {
       <td>
         <div class="feed-copy-box" data-feed-box="${ep.id}">
           <div class="feed-copy-controls">
-            <select class="select-field feed-format-select" data-ep-format-select="${ep.id}" aria-label="Select feed format">
+            <select class="select-field feed-format-select" data-ep-format-select="${ep.id}" aria-label="Select feed format for ${escapeHtml(ep.name)}">
               ${formatOptionsHtml}
             </select>
             <button type="button" class="btn btn-primary btn-sm" data-copy-ep-url="${ep.id}" ${initialUrl ? '' : 'disabled'}>Copy URL</button>
@@ -2017,12 +2179,13 @@ function closePreviewEndpointModal() {
 
 async function refreshEndpointPreview() {
   if (!previewEndpointTarget) return;
+  const targetId = previewEndpointTarget.id;
   hideError('pm-error');
   const fmt = el('pm-format-select').value;
   const limit = el('pm-limit-select').value;
-  const feedUrl = buildTaggedFeedUrl(previewEndpointTarget.id, fmt);
-  const exceptionsUrl = buildExceptionsFeedUrl(previewEndpointTarget.id, fmt);
-  const standaloneUrl = buildStandaloneFeedUrl(previewEndpointTarget.id, fmt);
+  const feedUrl = buildTaggedFeedUrl(targetId, fmt);
+  const exceptionsUrl = buildExceptionsFeedUrl(targetId, fmt);
+  const standaloneUrl = buildStandaloneFeedUrl(targetId, fmt);
   const showCompanion = supportsCompanionUrls(fmt);
   el('pm-feed-url').textContent = feedUrl || missingFeedUrl;
   el('btn-pm-copy-url').disabled = !feedUrl;
@@ -2036,13 +2199,15 @@ async function refreshEndpointPreview() {
 
   try {
     const params = new URLSearchParams({ format: fmt, limit });
-    const res = await apiCall('GET', `/api/endpoints/${previewEndpointTarget.id}/preview?${params.toString()}`);
+    const res = await apiCall('GET', `/api/endpoints/${targetId}/preview?${params.toString()}`);
+    if (!previewEndpointTarget || previewEndpointTarget.id !== targetId) return;
     el('pm-total-count').textContent = formatNumber(res.total_domains_count);
     el('pm-excluded-count').textContent = formatNumber(res.excluded_count);
     el('pm-etag').textContent = res.etag || '—';
     el('pm-etag').title = res.etag || '';
     el('pm-output-pre').textContent = res.preview_text || '(empty output — link active Source Groups with synced domains)';
   } catch (err) {
+    if (!previewEndpointTarget || previewEndpointTarget.id !== targetId) return;
     el('pm-output-pre').textContent = '';
     showError('pm-error', err.message);
   }
@@ -2734,6 +2899,7 @@ function closeAllModals() {
   closeGroupModal();
   closeSourceModal();
   closeExclusionModal();
+  closeExclusionSourceModal();
   closeBulkDomainsModal();
   closeEndpointModal();
   closePreviewEndpointModal();
@@ -2770,9 +2936,16 @@ document.addEventListener('DOMContentLoaded', () => {
 
   el('refresh-btn').addEventListener('click', async () => {
     const activeBtn = document.querySelector('.tab-btn.active');
-    if (activeBtn) {
+    if (!activeBtn) return;
+    const btn = el('refresh-btn');
+    btn.disabled = true;
+    try {
       await loadActiveTabData(activeBtn.dataset.tab);
       showToast('Dashboard refreshed', 'success');
+    } catch (err) {
+      showToast(`Refresh failed: ${err.message}`, 'error');
+    } finally {
+      btn.disabled = false;
     }
   });
 
@@ -2781,7 +2954,11 @@ document.addEventListener('DOMContentLoaded', () => {
   document.querySelectorAll('.tab-btn').forEach((btn) => {
     btn.addEventListener('click', async () => {
       activateTab(btn.dataset.tab);
-      await loadActiveTabData(btn.dataset.tab);
+      try {
+        await loadActiveTabData(btn.dataset.tab);
+      } catch (err) {
+        showToast(`Failed to load tab: ${err.message}`, 'error');
+      }
     });
   });
 
@@ -2970,7 +3147,9 @@ document.addEventListener('DOMContentLoaded', () => {
   });
 
   document.addEventListener('keydown', (event) => {
-    if (event.key === 'Escape') closeAllModals();
+    if (event.key === 'Escape' && document.querySelector('.modal-overlay:not(.hidden)')) {
+      closeAllModals();
+    }
   });
 
   if (Session.isSet()) {

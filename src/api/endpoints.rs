@@ -6,8 +6,8 @@ use std::sync::Arc;
 
 use axum::{Extension, Json, extract::State, http::StatusCode, response::IntoResponse};
 use sea_orm::{
-    ActiveModelTrait, ActiveValue::Set, ColumnTrait, EntityTrait, ExprTrait, QueryFilter,
-    QueryOrder, TransactionTrait,
+    ActiveModelTrait, ActiveValue::Set, ColumnTrait, EntityTrait, ExprTrait, PaginatorTrait,
+    QueryFilter, QueryOrder, QuerySelect, TransactionTrait,
 };
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
@@ -271,11 +271,30 @@ pub async fn list_endpoints(
             .await?
     };
 
+    if rows.is_empty() {
+        return Ok(Json(Vec::<EndpointResponse>::new()));
+    }
+
+    let endpoint_ids: Vec<Uuid> = rows.iter().map(|r| r.id).collect();
+    let owner_ids: HashSet<Uuid> = rows.iter().map(|r| r.owner_key_id).collect();
+    let mut links_by_ep = EndpointLinks::load_batch(&state.db, &caller, &endpoint_ids).await?;
+    let owner_names: HashMap<Uuid, String> = ApiKey::find()
+        .select_only()
+        .column(api_key::Column::Id)
+        .column(api_key::Column::Name)
+        .filter(api_key::Column::Id.is_in(owner_ids))
+        .into_tuple::<(Uuid, String)>()
+        .all(&state.db)
+        .await?
+        .into_iter()
+        .collect();
+
     let mut out = Vec::with_capacity(rows.len());
     for row in rows {
-        let links = EndpointLinks::load(&state.db, &caller, row.id).await?;
+        let links = links_by_ep.remove(&row.id).unwrap_or_default();
         if links.fully_visible {
-            out.push(build_endpoint_response(&state, row, links).await?);
+            let owner_name = owner_names.get(&row.owner_key_id).cloned();
+            out.push(build_endpoint_response_with_owner(&state, row, links, owner_name).await?);
         }
     }
     Ok(Json(out))
@@ -660,7 +679,7 @@ pub async fn preview_endpoint(
         };
 
     let lines: Vec<String> = rendered
-        .body
+        .body_str()
         .lines()
         .take(limit)
         .map(str::to_owned)
@@ -698,10 +717,9 @@ async fn validate_exclusion_group_ids(
     let unique: HashSet<Uuid> = ids.iter().copied().collect();
     let count = ExclusionGroup::find()
         .filter(exclusion_group::Column::Id.is_in(unique.iter().copied()))
-        .all(db)
-        .await?
-        .len();
-    if count != unique.len() {
+        .count(db)
+        .await?;
+    if count != u64::try_from(unique.len()).unwrap_or(u64::MAX) {
         return Err(AppError::NotFound);
     }
     Ok(())
@@ -738,6 +756,7 @@ async fn replace_endpoint_links<C: sea_orm::ConnectionTrait>(
     Ok(())
 }
 
+#[derive(Default)]
 struct EndpointLinks {
     group_ids: Vec<Uuid>,
     exclusion_group_ids: Vec<Uuid>,
@@ -750,45 +769,113 @@ impl EndpointLinks {
         caller: &api_key::Model,
         endpoint_id: Uuid,
     ) -> Result<Self, AppError> {
-        let mut group_ids: Vec<_> = ExportEndpointGroup::find()
+        let group_ids: Vec<Uuid> = ExportEndpointGroup::find()
+            .select_only()
+            .column(export_endpoint_group::Column::ListGroupId)
             .filter(export_endpoint_group::Column::EndpointId.eq(endpoint_id))
+            .into_tuple::<Uuid>()
             .all(db)
-            .await?
-            .into_iter()
-            .map(|row| row.list_group_id)
-            .collect();
-        let mut exclusion_group_ids: Vec<_> = ExportEndpointExclusion::find()
+            .await?;
+        let exclusion_group_ids: Vec<Uuid> = ExportEndpointExclusion::find()
+            .select_only()
+            .column(export_endpoint_exclusion::Column::ExclusionGroupId)
             .filter(export_endpoint_exclusion::Column::EndpointId.eq(endpoint_id))
+            .into_tuple::<Uuid>()
             .all(db)
-            .await?
-            .into_iter()
-            .map(|row| row.exclusion_group_id)
-            .collect();
+            .await?;
 
+        let visible = if !caller.is_master && !group_ids.is_empty() {
+            Some(load_visible_group_ids(db, caller.id).await?)
+        } else {
+            None
+        };
+        let can_excl = if exclusion_group_ids.is_empty() {
+            true
+        } else {
+            can_read_exclusions(db, caller).await?
+        };
+        Ok(Self::apply_visibility(
+            group_ids,
+            exclusion_group_ids,
+            visible.as_ref(),
+            can_excl,
+        ))
+    }
+
+    async fn load_batch(
+        db: &impl sea_orm::ConnectionTrait,
+        caller: &api_key::Model,
+        endpoint_ids: &[Uuid],
+    ) -> Result<HashMap<Uuid, Self>, AppError> {
+        let group_rows: Vec<(Uuid, Uuid)> = ExportEndpointGroup::find()
+            .select_only()
+            .column(export_endpoint_group::Column::EndpointId)
+            .column(export_endpoint_group::Column::ListGroupId)
+            .filter(export_endpoint_group::Column::EndpointId.is_in(endpoint_ids.iter().copied()))
+            .into_tuple::<(Uuid, Uuid)>()
+            .all(db)
+            .await?;
+        let excl_rows: Vec<(Uuid, Uuid)> = ExportEndpointExclusion::find()
+            .select_only()
+            .column(export_endpoint_exclusion::Column::EndpointId)
+            .column(export_endpoint_exclusion::Column::ExclusionGroupId)
+            .filter(
+                export_endpoint_exclusion::Column::EndpointId.is_in(endpoint_ids.iter().copied()),
+            )
+            .into_tuple::<(Uuid, Uuid)>()
+            .all(db)
+            .await?;
+
+        let visible = if !caller.is_master && !group_rows.is_empty() {
+            Some(load_visible_group_ids(db, caller.id).await?)
+        } else {
+            None
+        };
+        let can_excl = if excl_rows.is_empty() {
+            true
+        } else {
+            can_read_exclusions(db, caller).await?
+        };
+
+        let mut groups_by_ep: HashMap<Uuid, Vec<Uuid>> = HashMap::new();
+        for (ep_id, gid) in group_rows {
+            groups_by_ep.entry(ep_id).or_default().push(gid);
+        }
+        let mut excls_by_ep: HashMap<Uuid, Vec<Uuid>> = HashMap::new();
+        for (ep_id, eid) in excl_rows {
+            excls_by_ep.entry(ep_id).or_default().push(eid);
+        }
+
+        let mut out = HashMap::with_capacity(endpoint_ids.len());
+        for &ep_id in endpoint_ids {
+            let group_ids = groups_by_ep.remove(&ep_id).unwrap_or_default();
+            let excl_ids = excls_by_ep.remove(&ep_id).unwrap_or_default();
+            out.insert(
+                ep_id,
+                Self::apply_visibility(group_ids, excl_ids, visible.as_ref(), can_excl),
+            );
+        }
+        Ok(out)
+    }
+
+    fn apply_visibility(
+        mut group_ids: Vec<Uuid>,
+        mut exclusion_group_ids: Vec<Uuid>,
+        visible_groups: Option<&HashSet<Uuid>>,
+        can_excl: bool,
+    ) -> Self {
         let linked_count = group_ids.len() + exclusion_group_ids.len();
-        if !caller.is_master && !group_ids.is_empty() {
-            let visible: HashSet<_> = ApiKeyPermission::find()
-                .filter(api_key_permission::Column::ApiKeyId.eq(caller.id))
-                .filter(
-                    api_key_permission::Column::CanManageSources
-                        .eq(true)
-                        .or(api_key_permission::Column::CanExport.eq(true)),
-                )
-                .all(db)
-                .await?
-                .into_iter()
-                .map(|permission| permission.list_group_id)
-                .collect();
+        if let Some(visible) = visible_groups {
             group_ids.retain(|id| visible.contains(id));
         }
-        if !exclusion_group_ids.is_empty() && !can_read_exclusions(db, caller).await? {
+        if !can_excl {
             exclusion_group_ids.clear();
         }
-        Ok(Self {
+        Self {
             fully_visible: linked_count == group_ids.len() + exclusion_group_ids.len(),
             group_ids,
             exclusion_group_ids,
-        })
+        }
     }
 
     async fn get_rendered(
@@ -809,6 +896,25 @@ impl EndpointLinks {
     }
 }
 
+async fn load_visible_group_ids(
+    db: &impl sea_orm::ConnectionTrait,
+    api_key_id: Uuid,
+) -> Result<HashSet<Uuid>, AppError> {
+    let rows: Vec<Uuid> = ApiKeyPermission::find()
+        .select_only()
+        .column(api_key_permission::Column::ListGroupId)
+        .filter(api_key_permission::Column::ApiKeyId.eq(api_key_id))
+        .filter(
+            api_key_permission::Column::CanManageSources
+                .eq(true)
+                .or(api_key_permission::Column::CanExport.eq(true)),
+        )
+        .into_tuple::<Uuid>()
+        .all(db)
+        .await?;
+    Ok(rows.into_iter().collect())
+}
+
 async fn build_endpoint_mutation_response(
     state: &AppState,
     caller: &api_key::Model,
@@ -827,7 +933,15 @@ async fn build_endpoint_response(
         .one(&state.db)
         .await?
         .map(|k| k.name);
+    build_endpoint_response_with_owner(state, ep, links, owner_key_name).await
+}
 
+async fn build_endpoint_response_with_owner(
+    state: &AppState,
+    ep: export_endpoint::Model,
+    links: EndpointLinks,
+    owner_key_name: Option<String>,
+) -> Result<EndpointResponse, AppError> {
     let default_fmt = OutputFormat::from_str(&ep.default_format).unwrap_or_default();
     let (compiled_domains_count, excluded_domains_count) = if links.fully_visible {
         links

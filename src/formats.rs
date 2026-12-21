@@ -229,7 +229,7 @@ pub struct RenderedFeed {
     /// Canonical format tag.
     pub format: OutputFormat,
     /// Rendered UTF-8 body, or member contents for an archive preview.
-    pub body: String,
+    pub body: Bytes,
     archive: Option<Bytes>,
     /// Pre-compressed gzip wire payload for HTTP `Content-Encoding: gzip` (`None` for `SquidGuard`).
     pub gzip_body: Option<Bytes>,
@@ -242,16 +242,20 @@ pub struct RenderedFeed {
 }
 
 impl RenderedFeed {
+    /// Returns the rendered UTF-8 body as a string slice.
+    #[must_use]
+    pub fn body_str(&self) -> &str {
+        std::str::from_utf8(&self.body).unwrap_or("")
+    }
+
     /// Returns the uncompressed wire payload, or archive bytes for `SquidGuard`.
     #[must_use]
     pub fn as_bytes(&self) -> &[u8] {
-        self.archive.as_deref().unwrap_or(self.body.as_bytes())
+        self.archive.as_deref().unwrap_or(&self.body)
     }
 
     pub(crate) fn response_body(&self) -> Bytes {
-        self.archive
-            .clone()
-            .unwrap_or_else(|| Bytes::from(self.body.clone()))
+        self.archive.clone().unwrap_or_else(|| self.body.clone())
     }
 }
 
@@ -385,7 +389,9 @@ pub(crate) fn render_standalone(
         .filter(|dom| !unsafe_parents.contains(dom))
         .collect();
 
-    let mut lines: Vec<String> = Vec::new();
+    let mut domain_count = 0usize;
+    let mut domains_buf =
+        String::with_capacity(plain_domains.len().saturating_mul(24).saturating_add(16));
     match format {
         OutputFormat::OnlyDomains => {
             for dom in plain_domains {
@@ -398,21 +404,25 @@ pub(crate) fn render_standalone(
                 {
                     continue;
                 }
-                lines.push(dom.clone());
+                domains_buf.push_str(dom);
+                domains_buf.push('\n');
+                domain_count += 1;
             }
         }
         OutputFormat::Wildcard => {
             for dom in plain_domains {
                 let s = dom.as_str();
                 if unsafe_parents.contains(s) {
-                    lines.push(dom.clone());
+                    domains_buf.push_str(dom);
+                    domains_buf.push('\n');
+                    domain_count += 1;
                 } else if !crate::domain::strict_ancestors(s)
                     .any(|parent| safe_set.contains(parent))
                 {
-                    let mut wild = String::with_capacity(dom.len() + 2);
-                    wild.push_str("*.");
-                    wild.push_str(dom);
-                    lines.push(wild);
+                    domains_buf.push_str("*.");
+                    domains_buf.push_str(dom);
+                    domains_buf.push('\n');
+                    domain_count += 1;
                 }
             }
         }
@@ -424,13 +434,9 @@ pub(crate) fn render_standalone(
         }
     }
 
-    let domain_count = lines.len();
-    let mut body = String::with_capacity(domain_count.saturating_mul(28).saturating_add(256));
+    let mut body = String::with_capacity(domains_buf.len().saturating_add(256));
     write_comment_header(&mut body, "#", format, domain_count, meta);
-    for line in &lines {
-        body.push_str(line);
-        body.push('\n');
-    }
+    body.push_str(&domains_buf);
     let etag = feed_etag(
         meta.endpoint_id,
         format,
@@ -440,7 +446,7 @@ pub(crate) fn render_standalone(
     let gzip_body = Some(compress_gzip_bytes(body.as_bytes())?);
     Ok(RenderedFeed {
         format,
-        body,
+        body: Bytes::from(body),
         archive: None,
         gzip_body,
         etag,
@@ -477,7 +483,7 @@ pub(crate) fn render_exceptions(
     let gzip_body = Some(compress_gzip_bytes(body.as_bytes())?);
     Ok(RenderedFeed {
         format,
-        body,
+        body: Bytes::from(body),
         archive: None,
         gzip_body,
         etag,
@@ -575,7 +581,7 @@ fn render_text(
     let gzip_body = Some(compress_gzip_bytes(body.as_bytes())?);
     Ok(RenderedFeed {
         format,
-        body,
+        body: Bytes::from(body),
         archive: None,
         gzip_body,
         etag,
@@ -626,7 +632,7 @@ pub(crate) fn render_rpz(
     let gzip_body = Some(compress_gzip_bytes(body.as_bytes())?);
     Ok(RenderedFeed {
         format,
-        body,
+        body: Bytes::from(body),
         archive: None,
         gzip_body,
         etag,
@@ -808,7 +814,7 @@ mod tests {
             &meta,
         )?;
         assert_eq!(default_wild.domain_count, 1);
-        assert!(default_wild.body.ends_with("*.example.test\n"));
+        assert!(default_wild.body_str().ends_with("*.example.test\n"));
 
         let standalone_wild = render_standalone(
             &domains,
@@ -819,8 +825,8 @@ mod tests {
             ts,
         )?;
         assert_eq!(standalone_wild.domain_count, 4);
-        assert!(standalone_wild.body.contains("# Entries: 4\n"));
-        assert!(standalone_wild.body.ends_with(concat!(
+        assert!(standalone_wild.body_str().contains("# Entries: 4\n"));
+        assert!(standalone_wild.body_str().ends_with(concat!(
             "branch.example.test\n",
             "example.test\n",
             "*.safe.example.test\n",
@@ -838,7 +844,7 @@ mod tests {
         assert_eq!(standalone_plain.domain_count, 2);
         assert!(
             standalone_plain
-                .body
+                .body_str()
                 .ends_with("safe.example.test\nsibling.branch.example.test\n")
         );
 
@@ -849,7 +855,11 @@ mod tests {
             ts,
         )?;
         assert_eq!(exceptions.domain_count, 1);
-        assert!(exceptions.body.ends_with("allow.branch.example.test\n"));
+        assert!(
+            exceptions
+                .body_str()
+                .ends_with("allow.branch.example.test\n")
+        );
         assert_ne!(exceptions.etag, default_wild.etag);
         assert_ne!(standalone_wild.etag, default_wild.etag);
         Ok(())
@@ -890,8 +900,11 @@ mod tests {
                 format.supports_allow_exceptions() || rescopes
             );
             assert_eq!(rendered, render_feed(&domains, &exceptions, format, &meta)?);
-            let parsed =
-                crate::parsers::parse_feed(&rendered.body, crate::parsers::ParserMode::Auto, None)?;
+            let parsed = crate::parsers::parse_feed(
+                rendered.body_str(),
+                crate::parsers::ParserMode::Auto,
+                None,
+            )?;
             assert_eq!(
                 parsed.total_count(),
                 match format {
@@ -915,18 +928,18 @@ mod tests {
 
         let abp = render_feed(&domains, &exceptions, OutputFormat::Adblock, &meta)?;
         assert!(
-            abp.body
+            abp.body_str()
                 .ends_with("@@||exact.example.com^\n@@||login.example.com^\n")
         );
 
         let rpz = render_feed(&domains, &exceptions, OutputFormat::Rpz, &meta)?;
-        assert!(rpz.body.ends_with(concat!(
+        assert!(rpz.body_str().ends_with(concat!(
             "exact.example.com CNAME rpz-passthru.\n",
             "login.example.com CNAME rpz-passthru.\n",
             "*.login.example.com CNAME rpz-passthru.\n",
         )));
         let controld = render_feed(&domains, &exceptions, OutputFormat::ControlD, &meta)?;
-        let document: serde_json::Value = serde_json::from_str(&controld.body)?;
+        let document: serde_json::Value = serde_json::from_str(controld.body_str())?;
         assert_eq!(document["rules"][0]["PK"], "example.com");
         assert_eq!(document["rules"][1]["PK"], "exact.example.com");
         assert_eq!(document["rules"][1]["action"]["do"], 1);
@@ -968,66 +981,72 @@ mod tests {
         );
 
         let bare_domains = render_feed(&domains, &[], OutputFormat::OnlyDomains, &meta_bare)?;
-        assert_eq!(bare_domains.body, "ads.example.com\ntrack.example.org\n");
+        assert_eq!(
+            bare_domains.body_str(),
+            "ads.example.com\ntrack.example.org\n"
+        );
         let bare_domains_again = render_feed(&domains, &[], OutputFormat::OnlyDomains, &meta_bare)?;
         assert_eq!(bare_domains.etag, bare_domains_again.etag);
 
         let wild = render_feed(&domains, &[], OutputFormat::Wildcard, &meta_bare)?;
-        assert_eq!(wild.body, "*.ads.example.com\n*.track.example.org\n");
+        assert_eq!(wild.body_str(), "*.ads.example.com\n*.track.example.org\n");
 
         let abp = render_feed(&domains, &[], OutputFormat::Adblock, &meta_comments)?;
-        assert!(abp.body.starts_with("[Adblock Plus]\n! Title:"));
+        assert!(abp.body_str().starts_with("[Adblock Plus]\n! Title:"));
         assert!(
-            abp.body
+            abp.body_str()
                 .contains("\n||ads.example.com^\n||track.example.org^\n")
         );
 
         let dnsmasq = render_feed(&domains, &[], OutputFormat::Dnsmasq, &meta_bare)?;
         assert_eq!(
-            dnsmasq.body,
+            dnsmasq.body_str(),
             "local=/ads.example.com/\nlocal=/track.example.org/\n"
         );
 
         let rpz = render_feed(&domains, &[], OutputFormat::Rpz, &meta_comments)?;
-        assert!(rpz.body.starts_with("; Title:"));
+        assert!(rpz.body_str().starts_with("; Title:"));
         assert!(
-            rpz.body
+            rpz.body_str()
                 .contains("$TTL 3600\n@ SOA localhost. root.localhost. 202611240")
         );
         assert!(
-            rpz.body
+            rpz.body_str()
                 .contains("ads.example.com CNAME .\n*.ads.example.com CNAME .\n")
         );
 
         let hosts = render_feed(&domains, &[], OutputFormat::Hosts, &meta_bare)?;
         assert_eq!(
-            hosts.body,
+            hosts.body_str(),
             "0.0.0.0 ads.example.com\n0.0.0.0 track.example.org\n"
         );
 
         let unbound = render_feed(&domains, &[], OutputFormat::Unbound, &meta_bare)?;
         assert_eq!(
-            unbound.body,
+            unbound.body_str(),
             "local-zone: \"ads.example.com.\" always_nxdomain\nlocal-zone: \"track.example.org.\" always_nxdomain\n"
         );
 
         let controld = render_feed(&domains, &[], OutputFormat::ControlD, &meta_comments)?;
-        assert!(!controld.body.trim_start().starts_with('#'));
-        assert!(!controld.body.trim_start().starts_with(';'));
-        assert_eq!(controld.body.lines().count(), domains.len() + 2);
+        assert!(!controld.body_str().trim_start().starts_with('#'));
+        assert!(!controld.body_str().trim_start().starts_with(';'));
+        assert_eq!(controld.body_str().lines().count(), domains.len() + 2);
         assert_eq!(
-            controld.body.lines().nth(1),
+            controld.body_str().lines().nth(1),
             Some(r#"{"PK":"ads.example.com","action":{"do":0,"status":1}},"#)
         );
-        let json_val: serde_json::Value = serde_json::from_str(&controld.body)?;
+        let json_val: serde_json::Value = serde_json::from_str(controld.body_str())?;
         assert_eq!(json_val["group"]["group"], "opnsense-main");
         assert_eq!(json_val["group"]["action"]["do"], 0);
         assert_eq!(json_val["group"]["action"]["status"], 1);
         assert_eq!(json_val["rules"][0]["PK"], "ads.example.com");
         assert_eq!(json_val["rules"][1]["PK"], "track.example.org");
 
-        let roundtrip =
-            crate::parsers::parse_feed(&controld.body, crate::parsers::ParserMode::Auto, None)?;
+        let roundtrip = crate::parsers::parse_feed(
+            controld.body_str(),
+            crate::parsers::ParserMode::Auto,
+            None,
+        )?;
         assert_eq!(roundtrip.detected_format, "CONTROLD");
         assert_eq!(roundtrip.exact_count, 0);
         assert_eq!(roundtrip.skipped_count, 0);

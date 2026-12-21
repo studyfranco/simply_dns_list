@@ -65,6 +65,7 @@ class SyntheticUpstreamServer:
         self._lock = threading.Lock()
         self._routes: dict[str, dict[str, Any]] = {}
         self.requests_log: list[dict[str, Any]] = []
+        self.aborted_writes: list[str] = []
         parent = self
 
         class Handler(http.server.BaseHTTPRequestHandler):
@@ -128,8 +129,10 @@ class SyntheticUpstreamServer:
                 if body:
                     try:
                         self.wfile.write(body)
-                    except (BrokenPipeError, ConnectionResetError):
-                        pass
+                    except (BrokenPipeError, ConnectionResetError) as exc:
+                        self.close_connection = True
+                        with parent._lock:
+                            parent.aborted_writes.append(f"{self.path}: {type(exc).__name__}")
 
             def log_message(self, format: str, *args: Any) -> None:
                 return
@@ -166,6 +169,7 @@ class SyntheticUpstreamServer:
     def clear_requests(self) -> None:
         with self._lock:
             self.requests_log.clear()
+            self.aborted_writes.clear()
 
     def get_requests(self, path_prefix: str | None = None) -> list[dict[str, Any]]:
         with self._lock:
@@ -181,11 +185,22 @@ class SyntheticUpstreamServer:
 class CanonicalClient:
     """CANONICAL_V1 HMAC-SHA256 HTTP client using urllib.request."""
 
+    _cursor_lock = threading.Lock()
+    _shared_cursors: dict[tuple[str, str], int] = {}
+
     def __init__(self, base_url: str, api_key: str, signing_secret: str) -> None:
         self.base_url = base_url.rstrip("/")
         self.api_key = api_key
         self.signing_secret = signing_secret
-        self._ts_cursor = int(time.time()) - 100
+
+    def _next_timestamp(self) -> str:
+        now = int(time.time())
+        key = (self.base_url, self.api_key)
+        with self._cursor_lock:
+            prev = self._shared_cursors.get(key)
+            next_ts = max(now - 240, (prev + 1) if prev is not None else (now - 240))
+            self._shared_cursors[key] = next_ts
+        return str(next_ts)
 
     def sign_headers(
         self,
@@ -196,8 +211,7 @@ class CanonicalClient:
         timestamp: str | None = None,
     ) -> dict[str, str]:
         if timestamp is None:
-            self._ts_cursor += 1
-            ts = str(self._ts_cursor)
+            ts = self._next_timestamp()
         else:
             ts = timestamp
         msg = f"{method.upper()}\n{target_uri}\n{ts}\n".encode("utf-8") + raw_body
@@ -350,15 +364,17 @@ class DaemonInstance:
 
         if wait_ready:
             ready_deadline = time.monotonic() + 10.0
+            ready_err: Exception | None = None
             while time.monotonic() < ready_deadline:
                 try:
                     with urllib.request.urlopen(f"{self.base_url}/ready", timeout=2) as resp:
                         if resp.status == 200:
                             break
-                except Exception:
+                except (urllib.error.URLError, OSError, TimeoutError) as exc:
+                    ready_err = exc
                     time.sleep(0.05)
             else:
-                raise RuntimeError("Daemon /ready did not return 200")
+                raise RuntimeError(f"Daemon /ready did not return 200 (last_err={ready_err})")
 
         if self.bootstrap_path.exists():
             creds = json.loads(self.bootstrap_path.read_text(encoding="utf-8"))

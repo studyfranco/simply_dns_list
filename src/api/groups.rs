@@ -5,7 +5,7 @@ use std::collections::{HashMap, HashSet};
 use axum::{Extension, Json, extract::State, http::StatusCode, response::IntoResponse};
 use sea_orm::{
     ActiveModelTrait, ActiveValue::Set, ColumnTrait, EntityTrait, QueryFilter, QueryOrder,
-    TransactionTrait,
+    QuerySelect, TransactionTrait,
 };
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
@@ -146,13 +146,23 @@ pub async fn list_groups(
             .await?
     };
 
-    let all_sources = ListSource::find().all(&state.db).await?;
+    let source_rows = ListSource::find()
+        .select_only()
+        .column(list_source::Column::GroupId)
+        .column(list_source::Column::IsActive)
+        .column_as(list_source::Column::Id.count(), "cnt")
+        .group_by(list_source::Column::GroupId)
+        .group_by(list_source::Column::IsActive)
+        .into_tuple::<(Uuid, bool, i64)>()
+        .all(&state.db)
+        .await?;
     let mut counts: HashMap<Uuid, (usize, usize)> = HashMap::new();
-    for src in all_sources {
-        let entry = counts.entry(src.group_id).or_default();
-        entry.0 += 1;
-        if src.is_active {
-            entry.1 += 1;
+    for (gid, is_active, cnt) in source_rows {
+        let n = usize::try_from(cnt).unwrap_or(0);
+        let entry = counts.entry(gid).or_default();
+        entry.0 += n;
+        if is_active {
+            entry.1 += n;
         }
     }
 

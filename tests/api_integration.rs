@@ -1126,7 +1126,7 @@ async fn identical_feed_bodies_have_endpoint_scoped_etags() {
         .await;
     assert_eq!(status, StatusCode::NOT_MODIFIED);
     assert_eq!(headers["etag"], first_etag);
-    assert!(body.is_empty());
+    assert_eq!(body, "");
     let (status, headers, second_body) = harness.public_get(&paths[1], ip, Some(first_etag)).await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(first_body, second_body);
@@ -1548,14 +1548,14 @@ async fn verify_conditional_304_precedence(
     let (st_inm, hdrs_inm, body_inm) =
         send_feed_with_headers(harness, plain_uri, ip, &[("If-None-Match", etag1)]).await;
     assert_eq!(st_inm, StatusCode::NOT_MODIFIED);
-    assert!(body_inm.is_empty());
+    assert_eq!(body_inm, [] as [u8; 0]);
     assert_eq!(hdrs_inm["vary"], "Accept-Encoding");
     assert_eq!(hdrs_inm["cache-control"], "private, no-cache");
 
     let (st_ims, hdrs_ims, body_ims) =
         send_feed_with_headers(harness, plain_uri, ip, &[("If-Modified-Since", lm1)]).await;
     assert_eq!(st_ims, StatusCode::NOT_MODIFIED);
-    assert!(body_ims.is_empty());
+    assert_eq!(body_ims, [] as [u8; 0]);
     assert_eq!(hdrs_ims["last-modified"], lm1);
 
     let (st_both, _, _) = send_feed_with_headers(

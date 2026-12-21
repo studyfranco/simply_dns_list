@@ -8,7 +8,7 @@
   <link rel="stylesheet" href="./style.css">
 </head>
 <body>
-  <div id="toast-container" class="toast-container"></div>
+  <div id="toast-container" class="toast-container" aria-live="polite" aria-atomic="false"></div>
 
   <!-- ═══════════════════════════════════════════════════ -->
   <!-- Login Screen                                        -->
@@ -45,14 +45,14 @@
         </div>
         <button type="submit" class="btn btn-primary">Unlock Dashboard</button>
       </form>
-      <div id="login-error" class="message error hidden"></div>
+      <div id="login-error" class="message error hidden" role="alert"></div>
     </div>
   </section>
 
   <!-- ═══════════════════════════════════════════════════ -->
   <!-- Authenticated Dashboard                             -->
   <!-- ═══════════════════════════════════════════════════ -->
-  <div id="dashboard-container" class="container hidden">
+  <div id="dashboard-container" class="container hidden" aria-hidden="true">
     <div id="top-bar" class="top-bar">
       <header class="header">
         <div class="logo">
@@ -70,20 +70,21 @@
         </div>
       </header>
 
-      <nav class="tab-nav" role="tablist">
-        <button type="button" class="tab-btn active" data-tab="groups" id="groups-tab-btn" role="tab" aria-selected="true">Source Groups</button>
-        <button type="button" class="tab-btn" data-tab="exclusions" id="exclusions-tab-btn" role="tab" aria-selected="false">Exclusions</button>
-        <button type="button" class="tab-btn" data-tab="endpoints" id="endpoints-tab-btn" role="tab" aria-selected="false">Export Endpoints</button>
-        <button type="button" class="tab-btn" data-tab="sync-logs" id="sync-logs-tab-btn" role="tab" aria-selected="false">Sync Logs</button>
-        <button type="button" class="tab-btn hidden" data-tab="keys" id="keys-tab-btn" role="tab" aria-selected="false">API Keys</button>
-        <button type="button" class="tab-btn hidden" data-tab="audit-logs" id="audit-tab-btn" role="tab" aria-selected="false">Audit Logs</button>
+      <nav class="tab-nav" role="tablist" aria-label="Dashboard sections">
+        <button type="button" class="tab-btn active" data-tab="groups" id="groups-tab-btn" role="tab" aria-selected="true" aria-controls="tab-groups">Source Groups</button>
+        <button type="button" class="tab-btn" data-tab="exclusions" id="exclusions-tab-btn" role="tab" aria-selected="false" aria-controls="tab-exclusions">Exclusions</button>
+        <button type="button" class="tab-btn" data-tab="endpoints" id="endpoints-tab-btn" role="tab" aria-selected="false" aria-controls="tab-endpoints">Export Endpoints</button>
+        <button type="button" class="tab-btn" data-tab="sync-logs" id="sync-logs-tab-btn" role="tab" aria-selected="false" aria-controls="tab-sync-logs">Sync Logs</button>
+        <button type="button" class="tab-btn hidden" data-tab="keys" id="keys-tab-btn" role="tab" aria-selected="false" aria-controls="tab-keys">API Keys</button>
+        <button type="button" class="tab-btn hidden" data-tab="audit-logs" id="audit-tab-btn" role="tab" aria-selected="false" aria-controls="tab-audit-logs">Audit Logs</button>
       </nav>
     </div>
 
+    <main class="dashboard-main">
     <!-- ───────────────────────────────────────────────── -->
     <!-- 1. TAB: Source Groups                             -->
     <!-- ───────────────────────────────────────────────── -->
-    <main id="tab-groups" class="tab-panel active">
+    <section id="tab-groups" class="tab-panel active" role="tabpanel" aria-labelledby="groups-tab-btn">
       <section class="card">
         <div class="list-header">
           <div>
@@ -168,12 +169,12 @@
           </table>
         </div>
       </section>
-    </main>
+    </section>
 
     <!-- ───────────────────────────────────────────────── -->
     <!-- 2. TAB: Exclusions (Allowlists / Whitelists)      -->
     <!-- ───────────────────────────────────────────────── -->
-    <main id="tab-exclusions" class="tab-panel">
+    <section id="tab-exclusions" class="tab-panel" role="tabpanel" aria-labelledby="exclusions-tab-btn">
       <section class="card">
         <div class="list-header">
           <div>
@@ -246,7 +247,7 @@
         </div>
 
         <div class="filters mb-4">
-          <input type="text" id="exclusion-entry-filter" class="input-field" placeholder="Filter entries by domain or comment (e.g. ads.example.com)...">
+          <input type="text" id="exclusion-entry-filter" class="input-field" placeholder="Filter entries by domain or comment (e.g. ads.example.com)..." aria-label="Filter manual exclusion entries">
           <span id="exclusion-entry-count" class="text-muted text-sm">0 entries</span>
         </div>
 
@@ -267,12 +268,12 @@
           </table>
         </div>
       </section>
-    </main>
+    </section>
 
     <!-- ───────────────────────────────────────────────── -->
     <!-- 3. TAB: Export Endpoints                          -->
     <!-- ───────────────────────────────────────────────── -->
-    <main id="tab-endpoints" class="tab-panel">
+    <section id="tab-endpoints" class="tab-panel" role="tabpanel" aria-labelledby="endpoints-tab-btn">
       <section class="card">
         <div class="list-header">
           <div>
@@ -313,12 +314,12 @@
           </table>
         </div>
       </section>
-    </main>
+    </section>
 
     <!-- ───────────────────────────────────────────────── -->
     <!-- 4. TAB: Sync Logs                                 -->
     <!-- ───────────────────────────────────────────────── -->
-    <main id="tab-sync-logs" class="tab-panel">
+    <section id="tab-sync-logs" class="tab-panel" role="tabpanel" aria-labelledby="sync-logs-tab-btn">
       <section class="card">
         <div class="list-header">
           <div>
@@ -328,17 +329,17 @@
         </div>
 
         <div class="filters mb-4">
-          <select id="sync-group-filter" class="select-field">
+          <select id="sync-group-filter" class="select-field" aria-label="Filter sync logs by source group">
             <option value="">All Visible Source Groups</option>
           </select>
-          <select id="sync-status-filter" class="select-field">
+          <select id="sync-status-filter" class="select-field" aria-label="Filter sync logs by status">
             <option value="">All Statuses</option>
             <option value="SUCCESS">SUCCESS</option>
             <option value="DEGRADED">DEGRADED</option>
             <option value="FAILED">FAILED</option>
             <option value="NOT_MODIFIED">NOT_MODIFIED</option>
           </select>
-          <select id="sync-trigger-filter" class="select-field">
+          <select id="sync-trigger-filter" class="select-field" aria-label="Filter sync logs by trigger">
             <option value="">All Triggers</option>
             <option value="SCHEDULER">SCHEDULER</option>
             <option value="MANUAL">MANUAL</option>
@@ -376,14 +377,14 @@
           <span id="sync-page-indicator" class="page-indicator">Page 1</span>
           <button type="button" id="sync-btn-next" class="btn btn-icon" disabled>Next &raquo;</button>
         </div>
-        <div id="sync-logs-error" class="message error hidden"></div>
+        <div id="sync-logs-error" class="message error hidden" role="alert"></div>
       </section>
-    </main>
+    </section>
 
     <!-- ───────────────────────────────────────────────── -->
     <!-- 5. TAB: API Keys (Master-only)                    -->
     <!-- ───────────────────────────────────────────────── -->
-    <main id="tab-keys" class="tab-panel">
+    <section id="tab-keys" class="tab-panel" role="tabpanel" aria-labelledby="keys-tab-btn">
       <section class="card">
         <div class="list-header">
           <div>
@@ -421,12 +422,12 @@
           <div class="text-muted text-sm">Loading runtime settings...</div>
         </div>
       </section>
-    </main>
+    </section>
 
     <!-- ───────────────────────────────────────────────── -->
     <!-- 6. TAB: Audit Logs (Master-only, 6/6 Parity)      -->
     <!-- ───────────────────────────────────────────────── -->
-    <main id="tab-audit-logs" class="tab-panel">
+    <section id="tab-audit-logs" class="tab-panel" role="tabpanel" aria-labelledby="audit-tab-btn">
       <section class="card">
         <div class="list-header">
           <div>
@@ -436,12 +437,12 @@
         </div>
 
         <div class="filters mb-4">
-          <input type="text" id="audit-key-filter" class="input-field" placeholder="API Key (name, prefix, UUID)...">
-          <input type="text" id="audit-action-filter" class="input-field font-mono" list="audit-action-options" placeholder="Exact action code...">
-          <input type="text" id="audit-target-filter" class="input-field font-mono" placeholder="Target resource...">
+          <input type="text" id="audit-key-filter" class="input-field" placeholder="API Key (name, prefix, UUID)..." aria-label="Filter audit logs by API key">
+          <input type="text" id="audit-action-filter" class="input-field font-mono" list="audit-action-options" placeholder="Exact action code..." aria-label="Filter audit logs by action">
+          <input type="text" id="audit-target-filter" class="input-field font-mono" placeholder="Target resource..." aria-label="Filter audit logs by target">
           <input type="text" id="audit-ip-filter" class="input-field font-mono" placeholder="Client IP..." aria-label="Client IP">
-          <input type="datetime-local" id="audit-from-filter" class="input-field" title="From (inclusive >=)">
-          <input type="datetime-local" id="audit-until-filter" class="input-field" title="Until (inclusive <=)">
+          <input type="datetime-local" id="audit-from-filter" class="input-field" title="From (inclusive >=)" aria-label="Filter audit logs from timestamp">
+          <input type="datetime-local" id="audit-until-filter" class="input-field" title="Until (inclusive <=)" aria-label="Filter audit logs until timestamp">
           <button type="button" id="audit-search-btn" class="btn btn-primary btn-sm" title="Apply filters">Search</button>
           <button type="button" id="audit-clear-btn" class="btn btn-secondary btn-sm">Clear</button>
         </div>
@@ -477,8 +478,9 @@
           <span id="audit-page-indicator" class="page-indicator">Page 1</span>
           <button type="button" id="audit-btn-next" class="btn btn-icon" disabled>Next &raquo;</button>
         </div>
-        <div id="audit-error" class="message error hidden"></div>
+        <div id="audit-error" class="message error hidden" role="alert"></div>
       </section>
+    </section>
     </main>
   </div>
 
@@ -495,6 +497,10 @@
     <option value="EXCLUSION_UPDATE"></option>
     <option value="EXCLUSION_DELETE"></option>
     <option value="EXCLUSION_REFRESH"></option>
+    <option value="EXCLUSION_SOURCE_CREATE"></option>
+    <option value="EXCLUSION_SOURCE_UPDATE"></option>
+    <option value="EXCLUSION_SOURCE_DELETE"></option>
+    <option value="EXCLUSION_SOURCE_REFRESH"></option>
     <option value="EXCLUSION_ENTRIES_ADD"></option>
     <option value="EXCLUSION_ENTRY_DELETE"></option>
     <option value="ENDPOINT_CREATE"></option>
@@ -564,7 +570,7 @@
           <button type="submit" id="gm-submit-btn" class="btn btn-primary">Create Group</button>
           <button type="button" id="gm-cancel-btn" class="btn btn-cancel">Cancel</button>
         </div>
-        <div id="gm-error" class="message error hidden"></div>
+        <div id="gm-error" class="message error hidden" role="alert"></div>
       </form>
     </div>
   </div>
@@ -661,7 +667,7 @@
         <div id="sm-test-panel" class="test-fetch-panel hidden">
           <div class="list-header">
             <h3>Dry-Run Test Result (Unsaved)</h3>
-            <select id="sm-test-view-mode" class="select-field feed-format-select">
+            <select id="sm-test-view-mode" class="select-field feed-format-select" aria-label="Dry-run sample view mode">
               <option value="both">Side-by-Side Samples</option>
               <option value="exact">Exact Sample Only</option>
               <option value="wildcard">Wildcard Sample Only</option>
@@ -705,7 +711,7 @@
             <div class="stat-tile"><dt class="stat-label">Duplicates</dt><dd id="sm-skip-duplicates" class="stat-value">0</dd></div>
           </dl>
 
-          <div id="sm-test-error" class="message error hidden"></div>
+          <div id="sm-test-error" class="message error hidden" role="alert"></div>
 
           <div class="sample-columns">
             <div id="sm-exact-box" class="sample-box">
@@ -730,7 +736,7 @@
           <button type="button" id="btn-source-test-fetch" class="btn btn-highlight">Test URL</button>
           <button type="button" id="sm-cancel-btn" class="btn btn-cancel">Cancel</button>
         </div>
-        <div id="sm-error" class="message error hidden"></div>
+        <div id="sm-error" class="message error hidden" role="alert"></div>
       </form>
     </div>
   </div>
@@ -770,11 +776,11 @@
             <label for="xm-url">Remote Allowlist URL (optional)</label>
             <input type="url" id="xm-url" class="input-field font-mono" placeholder="https://feeds.example.org/allowlist.txt">
             <small class="field-hint">Optional remote allowlist feed merged alongside manual entries.</small>
-            <label id="xm-clear-url-group" class="checkbox-label hidden">
-            <input type="checkbox" id="xm-clear-url">
-            <span>Clear saved remote URL</span>
-          </label>
-        </div>
+            <label id="xm-clear-url-group" class="checkbox-label hidden mt-2">
+              <input type="checkbox" id="xm-clear-url">
+              <span>Clear saved remote URL</span>
+            </label>
+          </div>
           <div class="form-group">
             <label for="xm-interval-preset">Remote Refresh Cadence</label>
             <div class="form-row-inline">
@@ -786,14 +792,14 @@
                 <option value="86400">24h</option>
                 <option value="custom">Custom</option>
               </select>
-              <input type="number" id="xm-interval-seconds" class="input-field font-mono interval-seconds" min="60" value="3600" placeholder="3600">
+              <input type="number" id="xm-interval-seconds" class="input-field font-mono interval-seconds" min="60" value="3600" placeholder="3600" aria-label="Remote refresh interval in seconds">
             </div>
           </div>
         </div>
 
         <div id="xm-test-panel" class="test-fetch-panel hidden">
           <div id="xm-test-summary" class="text-sm font-mono"></div>
-          <div id="xm-test-error" class="message error hidden"></div>
+          <div id="xm-test-error" class="message error hidden" role="alert"></div>
           <div class="sample-box mt-2">
             <div class="sample-box-header"><span>Allowlist Preview Sample</span></div>
             <ul id="xm-test-sample-list" class="sample-list"></ul>
@@ -805,7 +811,7 @@
           <button type="button" id="btn-exclusion-test-url" class="btn btn-highlight">Test URL</button>
           <button type="button" id="xm-cancel-btn" class="btn btn-cancel">Cancel</button>
         </div>
-        <div id="xm-error" class="message error hidden"></div>
+        <div id="xm-error" class="message error hidden" role="alert"></div>
       </form>
     </div>
   </div>
@@ -892,7 +898,7 @@
           <button type="submit" id="xsm-submit-btn" class="btn btn-primary">Add Remote Source</button>
           <button type="button" id="xsm-cancel-btn" class="btn btn-cancel">Cancel</button>
         </div>
-        <div id="xsm-error" class="message error hidden"></div>
+        <div id="xsm-error" class="message error hidden" role="alert"></div>
       </form>
     </div>
   </div>
@@ -931,7 +937,7 @@
           <button type="submit" id="bdm-submit-btn" class="btn btn-primary">Add Domains</button>
           <button type="button" id="bdm-cancel-btn" class="btn btn-cancel">Cancel</button>
         </div>
-        <div id="bdm-error" class="message error hidden"></div>
+        <div id="bdm-error" class="message error hidden" role="alert"></div>
       </form>
     </div>
   </div>
@@ -985,14 +991,14 @@
         </div>
 
         <div class="form-group">
-          <label>Linked Source Groups</label>
-          <div id="epm-groups-list" class="permissions-grid"></div>
+          <span id="epm-groups-label" class="form-group-label">Linked Source Groups</span>
+          <div id="epm-groups-list" class="permissions-grid" role="group" aria-labelledby="epm-groups-label"></div>
           <small id="epm-groups-hint" class="field-hint"></small>
         </div>
 
         <div class="form-group">
-          <label>Linked Exclusion Lists</label>
-          <div id="epm-exclusions-list" class="permissions-grid"></div>
+          <span id="epm-exclusions-label" class="form-group-label">Linked Exclusion Lists</span>
+          <div id="epm-exclusions-list" class="permissions-grid" role="group" aria-labelledby="epm-exclusions-label"></div>
           <small id="epm-exclusions-hint" class="field-hint"></small>
         </div>
 
@@ -1021,7 +1027,7 @@
           <button type="submit" id="epm-submit-btn" class="btn btn-primary">Create Endpoint</button>
           <button type="button" id="epm-cancel-btn" class="btn btn-cancel">Cancel</button>
         </div>
-        <div id="epm-error" class="message error hidden"></div>
+        <div id="epm-error" class="message error hidden" role="alert"></div>
       </form>
     </div>
   </div>
@@ -1038,7 +1044,7 @@
       <input type="hidden" id="pm-endpoint-id">
 
       <div class="filters mb-4">
-        <select id="pm-format-select" class="select-field font-mono">
+        <select id="pm-format-select" class="select-field font-mono" aria-label="Preview output format">
           <option value="onlydomains">onlydomains (OPNsense Unbound DNSBL)</option>
           <option value="wildcard">wildcard (*.ads.example.com)</option>
           <option value="adblock">adblock (||ads.example.com^)</option>
@@ -1051,7 +1057,7 @@
           <option value="squiddot">squiddot (Squid leading-dot ACL)</option>
           <option value="squidguard">squidguard (SquidGuard archive domains)</option>
         </select>
-        <select id="pm-limit-select" class="select-field font-mono preview-limit">
+        <select id="pm-limit-select" class="select-field font-mono preview-limit" aria-label="Preview line limit">
           <option value="100">First 100 lines</option>
           <option value="250">First 250 lines</option>
           <option value="500">First 500 lines</option>
@@ -1062,7 +1068,7 @@
       </div>
 
       <div class="form-group">
-        <label>Format Feed URL</label>
+        <span class="form-group-label">Format Feed URL</span>
         <code id="pm-feed-url" class="feed-url-code"></code>
       </div>
 
@@ -1104,7 +1110,7 @@
       </div>
 
       <pre id="pm-output-pre" class="output-block">Loading preview...</pre>
-      <div id="pm-error" class="message error hidden"></div>
+      <div id="pm-error" class="message error hidden" role="alert"></div>
 
       <div class="form-actions">
         <button type="button" id="pm-done-btn" class="btn btn-primary">Done</button>
@@ -1133,7 +1139,7 @@
           <button type="submit" id="tom-submit-btn" class="btn btn-primary">Transfer Owner</button>
           <button type="button" id="tom-cancel-btn" class="btn btn-cancel">Cancel</button>
         </div>
-        <div id="tom-error" class="message error hidden"></div>
+        <div id="tom-error" class="message error hidden" role="alert"></div>
       </form>
     </div>
   </div>
@@ -1173,16 +1179,16 @@
         </div>
 
         <div id="kf-initial-perms-section" class="form-group">
-          <label>Initial List Group Permissions (optional)</label>
+          <span id="kf-initial-perms-label" class="form-group-label">Initial List Group Permissions (optional)</span>
           <small class="field-hint mb-4">Grant per-group <code>can_manage_sources</code> and/or <code>can_export</code> rights immediately on creation.</small>
-          <div id="kf-initial-perms-list" class="perm-matrix-list"></div>
+          <div id="kf-initial-perms-list" class="perm-matrix-list" role="group" aria-labelledby="kf-initial-perms-label"></div>
         </div>
 
         <div class="form-actions">
           <button type="submit" id="kf-submit-btn" class="btn btn-primary">Create Key</button>
           <button type="button" id="kf-cancel" class="btn btn-cancel">Cancel</button>
         </div>
-        <div id="key-error" class="message error hidden"></div>
+        <div id="key-error" class="message error hidden" role="alert"></div>
       </form>
     </div>
   </div>
@@ -1199,7 +1205,7 @@
       <p id="kpm-subtitle" class="subtitle"></p>
       <input type="hidden" id="kpm-key-id">
       <div id="kpm-list" class="perm-matrix-list"></div>
-      <div id="kpm-error" class="message error hidden"></div>
+      <div id="kpm-error" class="message error hidden" role="alert"></div>
       <div class="form-actions">
         <button type="button" id="kpm-done-btn" class="btn btn-primary">Done</button>
       </div>
@@ -1258,7 +1264,7 @@
         <button type="button" id="rkm-confirm-btn" class="btn btn-danger">Reassign &amp; Delete Key</button>
         <button type="button" id="rkm-cancel-btn" class="btn btn-cancel">Cancel</button>
       </div>
-      <div id="rkm-error" class="message error hidden"></div>
+      <div id="rkm-error" class="message error hidden" role="alert"></div>
     </div>
   </div>
 

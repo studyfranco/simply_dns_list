@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import bz2
 import gzip
+import http.client
 import io
 import json
 import os
@@ -18,6 +19,7 @@ import tempfile
 import time
 import unittest
 import urllib.error
+import urllib.parse
 import urllib.request
 import uuid
 import zipfile
@@ -49,6 +51,32 @@ def _raw_http(
             return resp.status, {k.lower(): v for k, v in resp.headers.items()}, resp.read()
     except urllib.error.HTTPError as err:
         return err.code, {k.lower(): v for k, v in err.headers.items()}, err.read()
+
+
+def _raw_http_multi(
+    base_url: str,
+    method: str,
+    path_and_query: str,
+    *,
+    headers: list[tuple[str, str]] | None = None,
+    body: bytes = b"",
+) -> tuple[int, dict[str, str], bytes]:
+    parsed = urllib.parse.urlsplit(base_url)
+    assert parsed.hostname is not None and parsed.port is not None
+    conn = http.client.HTTPConnection(parsed.hostname, parsed.port, timeout=15)
+    try:
+        conn.putrequest(method.upper(), path_and_query)
+        if body:
+            conn.putheader("Content-Length", str(len(body)))
+        for k, v in headers or []:
+            conn.putheader(k, v)
+        conn.endheaders()
+        if body:
+            conn.send(body)
+        resp = conn.getresponse()
+        return resp.status, {k.lower(): v for k, v in resp.getheaders()}, resp.read()
+    finally:
+        conn.close()
 
 
 def _make_tar_bytes(
@@ -1176,3 +1204,582 @@ class ApiBlackboxTests(unittest.TestCase):
         self.assertEqual(st_inv, 200)
         self.assertNotEqual(h_inv["etag"], etag1)
         self.assertNotIn(b"c1.example.com", b_inv)
+
+    # ------------------------------------------------------------------
+    # REQ-004 Regression: owned_endpoint_count & secret exposure separation
+    # ------------------------------------------------------------------
+    @req("REQ-004")
+    def test_004b_key_owned_endpoint_count_and_secret_exposure(self) -> None:
+        """REQ-004: Accurate owned_endpoint_count across KeyResponse/MintedKeyResponse and secret separation."""
+        grp = self.client.json("POST", "/api/groups", {"name": f"cnt-grp-{uuid.uuid4().hex[:6]}"})
+        minted = self.client.json(
+            "POST",
+            "/api/keys",
+            {
+                "name": f"cnt-daughter-{uuid.uuid4().hex[:6]}",
+                "permissions": [
+                    {"list_group_id": grp["id"], "can_manage_sources": False, "can_export": True}
+                ],
+            },
+        )
+        self.assertEqual(minted["owned_endpoint_count"], 0)
+        self.assertTrue(minted.get("api_key"))
+        self.assertTrue(minted.get("signing_secret"))
+        self.assertNotEqual(minted["api_key"], self.client.api_key)
+        self.assertNotEqual(minted["signing_secret"], self.client.signing_secret)
+
+        daughter = run_blackbox.CanonicalClient(
+            self.daemon.base_url, minted["api_key"], minted["signing_secret"]
+        )
+        d_me0 = daughter.json("GET", "/api/auth/me")
+        self.assertEqual(d_me0["owned_endpoint_count"], 0)
+        self.assertNotIn("api_key", d_me0)
+        self.assertNotIn("signing_secret", d_me0)
+
+        # Daughter creates 2 endpoints; Master creates 1 endpoint and reassigns ownership to Daughter
+        d_ep1 = daughter.json(
+            "POST",
+            "/api/endpoints",
+            {"name": f"cnt-d1-{uuid.uuid4().hex[:6]}", "group_ids": [grp["id"]]},
+        )
+        daughter.json(
+            "POST",
+            "/api/endpoints",
+            {"name": f"cnt-d2-{uuid.uuid4().hex[:6]}", "group_ids": [grp["id"]]},
+        )
+        m_ep = self.client.json(
+            "POST",
+            "/api/endpoints",
+            {"name": f"cnt-m1-{uuid.uuid4().hex[:6]}", "group_ids": [grp["id"]]},
+        )
+        m_keys_before = self.client.json("GET", "/api/keys")
+        master_before = next(k for k in m_keys_before if k["is_master"])
+        master_owned_before = master_before["owned_endpoint_count"]
+        self.assertGreaterEqual(master_owned_before, 1)
+
+        self.client.json(
+            "PUT",
+            f"/api/endpoints/{m_ep['id']}/owner",
+            {"owner_key_id": minted["id"]},
+        )
+
+        # Read endpoints: GET /api/auth/me and GET /api/keys
+        d_me3 = daughter.json("GET", "/api/auth/me")
+        self.assertEqual(d_me3["owned_endpoint_count"], 3)
+        self.assertNotIn("api_key", d_me3)
+        self.assertNotIn("signing_secret", d_me3)
+
+        all_keys = self.client.json("GET", "/api/keys")
+        for k in all_keys:
+            self.assertNotIn("api_key", k)
+            self.assertNotIn("signing_secret", k)
+        d_row = next(k for k in all_keys if k["id"] == minted["id"])
+        m_row = next(k for k in all_keys if k["is_master"])
+        self.assertEqual(d_row["owned_endpoint_count"], 3)
+        self.assertEqual(m_row["owned_endpoint_count"], master_owned_before - 1)
+
+        # Update endpoints: PUT and PATCH never expose secrets and keep exact owned_endpoint_count
+        put_res = self.client.json(
+            "PUT",
+            f"/api/keys/{minted['id']}",
+            {"name": f"cnt-put-{uuid.uuid4().hex[:6]}"},
+        )
+        self.assertEqual(put_res["owned_endpoint_count"], 3)
+        self.assertNotIn("api_key", put_res)
+        self.assertNotIn("signing_secret", put_res)
+
+        patch_res = self.client.json(
+            "PATCH",
+            f"/api/keys/{minted['id']}",
+            {"name": f"cnt-patch-{uuid.uuid4().hex[:6]}"},
+        )
+        self.assertEqual(patch_res["owned_endpoint_count"], 3)
+        self.assertNotIn("api_key", patch_res)
+        self.assertNotIn("signing_secret", patch_res)
+
+        # Rotate endpoint returns only newly minted credentials + exact owned_endpoint_count
+        rotated = self.client.json("POST", f"/api/keys/{minted['id']}/rotate")
+        self.assertEqual(rotated["owned_endpoint_count"], 3)
+        self.assertNotEqual(rotated["api_key"], minted["api_key"])
+        self.assertNotEqual(rotated["signing_secret"], minted["signing_secret"])
+        self.assertNotEqual(rotated["api_key"], self.client.api_key)
+        self.assertNotEqual(rotated["signing_secret"], self.client.signing_secret)
+
+        # Old credentials rejected; rotated credentials work
+        st_old, _, _ = daughter.request("GET", "/api/auth/me")
+        self.assertEqual(st_old, 401)
+        daughter_rot = run_blackbox.CanonicalClient(
+            self.daemon.base_url, rotated["api_key"], rotated["signing_secret"]
+        )
+        self.assertEqual(daughter_rot.json("GET", "/api/auth/me")["owned_endpoint_count"], 3)
+
+        # Non-Master access to /api/keys* -> 403 Forbidden
+        for method, path, payload in (
+            ("GET", "/api/keys", None),
+            ("POST", "/api/keys", {"name": "forbidden"}),
+            ("PUT", f"/api/keys/{minted['id']}", {"name": "forbidden"}),
+            ("PATCH", f"/api/keys/{minted['id']}", {"name": "forbidden"}),
+            ("POST", f"/api/keys/{minted['id']}/rotate", None),
+            ("GET", f"/api/keys/{minted['id']}/secret", None),
+        ):
+            st_forb, _, _ = daughter_rot.request(method, path, json_body=payload)
+            self.assertEqual(st_forb, 403, f"Expected 403 on Daughter {method} {path}, got {st_forb}")
+
+        # Deleting an endpoint updates owned_endpoint_count immediately
+        daughter_rot.json("DELETE", f"/api/endpoints/{d_ep1['id']}", expected_status=204)
+        self.assertEqual(daughter_rot.json("GET", "/api/auth/me")["owned_endpoint_count"], 2)
+        d_row_after = next(
+            k for k in self.client.json("GET", "/api/keys") if k["id"] == minted["id"]
+        )
+        self.assertEqual(d_row_after["owned_endpoint_count"], 2)
+
+    # ------------------------------------------------------------------
+    # REQ-005 Regression: Trusted-Proxy Client IP Resolution
+    # ------------------------------------------------------------------
+    @req("REQ-005")
+    def test_005b_trusted_proxy_client_ip_resolution(self) -> None:
+        """REQ-005: Fail-closed X-Forwarded-For & X-Real-IP precedence across bound_ips and audit logs."""
+        # 1) Untrusted peer ignores X-Forwarded-For and X-Real-IP
+        untrusted_daemon = run_blackbox.DaemonInstance(
+            self.bin_path,
+            allow_private_targets=True,
+            extra_env={"TRUSTED_PROXIES": "192.0.2.1/32"},
+        )
+        untrusted_daemon.start(wait_ready=True)
+        try:
+            uc = untrusted_daemon.client()
+            u_grp = uc.json("POST", "/api/groups", {"name": f"ut-grp-{uuid.uuid4().hex[:6]}"})
+            uc.json(
+                "POST",
+                f"/api/groups/{u_grp['id']}/sources",
+                {"name": "ut-src", "source_kind": "MANUAL", "manual_content": "ut.example.com\n"},
+            )
+            u_daughter = uc.json(
+                "POST",
+                "/api/keys",
+                {
+                    "name": "ut-daughter",
+                    "bound_ips": "198.51.100.50/32",
+                    "permissions": [{"list_group_id": u_grp["id"], "can_export": True}],
+                },
+            )
+            u_dc = run_blackbox.CanonicalClient(
+                untrusted_daemon.base_url, u_daughter["api_key"], u_daughter["signing_secret"]
+            )
+            u_ep_spoof = uc.json(
+                "POST",
+                "/api/endpoints",
+                {
+                    "name": "ut-ep-spoof",
+                    "bound_ips": "198.51.100.50/32",
+                    "group_ids": [u_grp["id"]],
+                },
+            )
+            u_ep_peer = uc.json(
+                "POST",
+                "/api/endpoints",
+                {
+                    "name": "ut-ep-peer",
+                    "bound_ips": "127.0.0.1/32",
+                    "group_ids": [u_grp["id"]],
+                },
+            )
+            spoof_hdrs = [
+                ("X-Forwarded-For", "198.51.100.50"),
+                ("X-Real-IP", "198.51.100.50"),
+            ]
+            st_ep_spoof, _, _ = _raw_http_multi(
+                untrusted_daemon.base_url, "GET", u_ep_spoof["feed_path"], headers=spoof_hdrs
+            )
+            self.assertEqual(st_ep_spoof, 403)
+            st_ep_peer, _, _ = _raw_http_multi(
+                untrusted_daemon.base_url, "GET", u_ep_peer["feed_path"], headers=spoof_hdrs
+            )
+            self.assertEqual(st_ep_peer, 200)
+
+            d_hdrs = list(u_dc.sign_headers("GET", "/api/auth/me").items()) + spoof_hdrs
+            st_d, _, _ = _raw_http_multi(
+                untrusted_daemon.base_url, "GET", "/api/auth/me", headers=d_hdrs
+            )
+            self.assertEqual(st_d, 403)
+
+            audit_grp_name = f"ut-audit-{uuid.uuid4().hex[:8]}"
+            audit_body = json.dumps({"name": audit_grp_name}).encode("utf-8")
+            m_hdrs = list(uc.sign_headers("POST", "/api/groups", audit_body).items()) + [
+                ("Content-Type", "application/json"),
+                *spoof_hdrs,
+            ]
+            st_m, _, _ = _raw_http_multi(
+                untrusted_daemon.base_url, "POST", "/api/groups", headers=m_hdrs, body=audit_body
+            )
+            self.assertEqual(st_m, 201)
+            logs = uc.json("GET", "/api/audit-logs?action_exact=GROUP_CREATE&limit=50")
+            entry = next(lg for lg in logs if audit_grp_name in lg["target_resource"])
+            self.assertEqual(entry["client_ip"], "127.0.0.1")
+        finally:
+            untrusted_daemon.stop(cleanup=True)
+
+        # 2) Trusted proxy peer evaluates XFF right-to-left (fail-closed on unparseable hop) & X-Real-IP fallback
+        tp_daemon = run_blackbox.DaemonInstance(
+            self.bin_path,
+            allow_private_targets=True,
+            extra_env={"TRUSTED_PROXIES": "127.0.0.1/32,192.0.2.0/24"},
+        )
+        tp_daemon.start(wait_ready=True)
+        try:
+            tc = tp_daemon.client()
+            t_grp = tc.json("POST", "/api/groups", {"name": f"tp-grp-{uuid.uuid4().hex[:6]}"})
+            tc.json(
+                "POST",
+                f"/api/groups/{t_grp['id']}/sources",
+                {"name": "tp-src", "source_kind": "MANUAL", "manual_content": "tp.example.com\n"},
+            )
+            ep_client = tc.json(
+                "POST",
+                "/api/endpoints",
+                {
+                    "name": "tp-ep-client",
+                    "bound_ips": "198.51.100.50/32",
+                    "group_ids": [t_grp["id"]],
+                },
+            )
+            ep_spoof = tc.json(
+                "POST",
+                "/api/endpoints",
+                {
+                    "name": "tp-ep-spoof",
+                    "bound_ips": "203.0.113.9/32",
+                    "group_ids": [t_grp["id"]],
+                },
+            )
+            ep_left = tc.json(
+                "POST",
+                "/api/endpoints",
+                {
+                    "name": "tp-ep-left",
+                    "bound_ips": "198.51.100.99/32",
+                    "group_ids": [t_grp["id"]],
+                },
+            )
+            ep_peer = tc.json(
+                "POST",
+                "/api/endpoints",
+                {
+                    "name": "tp-ep-peer",
+                    "bound_ips": "127.0.0.1/32",
+                    "group_ids": [t_grp["id"]],
+                },
+            )
+            t_daughter = tc.json(
+                "POST",
+                "/api/keys",
+                {
+                    "name": "tp-daughter",
+                    "bound_ips": "198.51.100.50/32",
+                    "permissions": [{"list_group_id": t_grp["id"], "can_export": True}],
+                },
+            )
+            t_dc = run_blackbox.CanonicalClient(
+                tp_daemon.base_url, t_daughter["api_key"], t_daughter["signing_secret"]
+            )
+
+            def _assert_resolved_ip(
+                label: str,
+                hdrs: list[tuple[str, str]],
+                expected_ip: str,
+                *,
+                check_audit: bool = False,
+                check_daughter: bool = False,
+            ) -> None:
+                ep_map = {
+                    "198.51.100.50": ep_client["feed_path"],
+                    "203.0.113.9": ep_spoof["feed_path"],
+                    "198.51.100.99": ep_left["feed_path"],
+                    "127.0.0.1": ep_peer["feed_path"],
+                }
+                for ip_key, fpath in ep_map.items():
+                    st, _, _ = _raw_http_multi(tp_daemon.base_url, "GET", fpath, headers=hdrs)
+                    want = 200 if ip_key == expected_ip else 403
+                    self.assertEqual(
+                        st,
+                        want,
+                        f"[{label}] endpoint {ip_key} expected {want}, got {st}",
+                    )
+                if check_daughter:
+                    d_hdrs = list(t_dc.sign_headers("GET", "/api/auth/me").items()) + hdrs
+                    st_d, _, _ = _raw_http_multi(
+                        tp_daemon.base_url, "GET", "/api/auth/me", headers=d_hdrs
+                    )
+                    want_d = 200 if expected_ip == "198.51.100.50" else 403
+                    self.assertEqual(st_d, want_d, f"[{label}] daughter expected {want_d}, got {st_d}")
+                if check_audit:
+                    gname = f"tp-aud-{uuid.uuid4().hex[:8]}"
+                    gbody = json.dumps({"name": gname}).encode("utf-8")
+                    ah = list(tc.sign_headers("POST", "/api/groups", gbody).items()) + [
+                        ("Content-Type", "application/json"),
+                        *hdrs,
+                    ]
+                    st_a, _, _ = _raw_http_multi(
+                        tp_daemon.base_url, "POST", "/api/groups", headers=ah, body=gbody
+                    )
+                    self.assertEqual(st_a, 201)
+                    logs = tc.json("GET", "/api/audit-logs?action_exact=GROUP_CREATE&limit=100")
+                    rec = next(lg for lg in logs if gname in lg["target_resource"])
+                    self.assertEqual(
+                        rec["client_ip"],
+                        expected_ip,
+                        f"[{label}] audit log client_ip mismatch",
+                    )
+
+            # Valid XFF right-to-left skipping trusted hops beats X-Real-IP
+            _assert_resolved_ip(
+                "xff_rtl_valid",
+                [
+                    ("X-Forwarded-For", "203.0.113.9, 198.51.100.50, 192.0.2.15"),
+                    ("X-Real-IP", "203.0.113.9"),
+                ],
+                "198.51.100.50",
+                check_audit=True,
+                check_daughter=True,
+            )
+            # Multiple XFF headers concatenated right-to-left
+            _assert_resolved_ip(
+                "xff_multi_header",
+                [
+                    ("X-Forwarded-For", "203.0.113.9, 198.51.100.50"),
+                    ("X-Forwarded-For", "192.0.2.28"),
+                ],
+                "198.51.100.50",
+            )
+            # XFF absent -> X-Real-IP fallback
+            _assert_resolved_ip(
+                "xreal_xff_absent",
+                [("X-Real-IP", "198.51.100.50")],
+                "198.51.100.50",
+                check_audit=True,
+                check_daughter=True,
+            )
+            # XFF empty / commas only -> X-Real-IP fallback
+            _assert_resolved_ip(
+                "xreal_xff_empty",
+                [("X-Forwarded-For", " ,  , "), ("X-Real-IP", "198.51.100.50")],
+                "198.51.100.50",
+            )
+            # XFF trusted-only -> X-Real-IP fallback
+            _assert_resolved_ip(
+                "xreal_xff_trusted_only",
+                [("X-Forwarded-For", "127.0.0.1, 192.0.2.45"), ("X-Real-IP", "198.51.100.50")],
+                "198.51.100.50",
+            )
+            # Unparseable XFF hop aborts right-to-left traversal & falls back to valid X-Real-IP
+            _assert_resolved_ip(
+                "xff_unparseable_falls_back_xreal",
+                [
+                    ("X-Forwarded-For", "198.51.100.99, not-an-ip, 192.0.2.15"),
+                    ("X-Real-IP", "198.51.100.50"),
+                ],
+                "198.51.100.50",
+                check_audit=True,
+                check_daughter=True,
+            )
+            # Unparseable XFF hop without X-Real-IP falls back to peer IP (does NOT walk past malformed hop)
+            _assert_resolved_ip(
+                "xff_unparseable_no_xreal_peer_fallback",
+                [("X-Forwarded-For", "198.51.100.99, not-an-ip")],
+                "127.0.0.1",
+                check_audit=True,
+                check_daughter=True,
+            )
+            # Valid non-trusted right-side XFF hop wins before encountering a further-left malformed hop
+            _assert_resolved_ip(
+                "xff_valid_right_of_unparseable",
+                [
+                    ("X-Forwarded-For", "not-an-ip, 198.51.100.50, 192.0.2.15"),
+                    ("X-Real-IP", "203.0.113.9"),
+                ],
+                "198.51.100.50",
+            )
+            # Multiple XFF headers with right-hand unparseable hop fails closed out of XFF -> X-Real-IP fallback
+            _assert_resolved_ip(
+                "xff_multi_unparseable_falls_back_xreal",
+                [
+                    ("X-Forwarded-For", "198.51.100.99"),
+                    ("X-Forwarded-For", "not-an-ip, 192.0.2.15"),
+                    ("X-Real-IP", "198.51.100.50"),
+                ],
+                "198.51.100.50",
+            )
+            # IPv4-mapped IPv6 trusted proxy hop in XFF normalizes & is skipped
+            _assert_resolved_ip(
+                "xff_v4_mapped_trusted_hop_skipped",
+                [("X-Forwarded-For", "198.51.100.50, ::ffff:192.0.2.15")],
+                "198.51.100.50",
+            )
+            # Unparseable X-Real-IP -> peer IP fallback
+            _assert_resolved_ip(
+                "xreal_unparseable_peer_fallback",
+                [("X-Real-IP", "not-an-ip")],
+                "127.0.0.1",
+            )
+            # Trusted-proxy X-Real-IP (plain and IPv4-mapped IPv6) -> peer IP fallback
+            _assert_resolved_ip(
+                "xreal_trusted_rejected",
+                [("X-Real-IP", "192.0.2.88")],
+                "127.0.0.1",
+            )
+            _assert_resolved_ip(
+                "xreal_v4_mapped_trusted_rejected",
+                [("X-Real-IP", "::ffff:192.0.2.88")],
+                "127.0.0.1",
+            )
+            # Conflicting or mixed valid+empty / valid+invalid / valid+trusted X-Real-IP headers -> peer IP fallback
+            _assert_resolved_ip(
+                "xreal_conflicting_rejected",
+                [("X-Real-IP", "198.51.100.50"), ("X-Real-IP", "203.0.113.9")],
+                "127.0.0.1",
+                check_audit=True,
+                check_daughter=True,
+            )
+            _assert_resolved_ip(
+                "xreal_mixed_valid_empty_rejected",
+                [("X-Real-IP", "198.51.100.50"), ("X-Real-IP", "")],
+                "127.0.0.1",
+            )
+            _assert_resolved_ip(
+                "xreal_mixed_valid_invalid_rejected",
+                [("X-Real-IP", "198.51.100.50"), ("X-Real-IP", "not-an-ip")],
+                "127.0.0.1",
+            )
+            _assert_resolved_ip(
+                "xreal_mixed_valid_trusted_rejected",
+                [("X-Real-IP", "198.51.100.50"), ("X-Real-IP", "192.0.2.15")],
+                "127.0.0.1",
+            )
+            # Consistent duplicate X-Real-IP headers (IPv4 + IPv4-mapped IPv6) -> accepted
+            _assert_resolved_ip(
+                "xreal_consistent_v4_mapped",
+                [("X-Real-IP", "198.51.100.50"), ("X-Real-IP", "::ffff:198.51.100.50")],
+                "198.51.100.50",
+            )
+            # No forwarding headers -> peer IP fallback
+            _assert_resolved_ip(
+                "no_headers_peer_fallback",
+                [],
+                "127.0.0.1",
+            )
+        finally:
+            tp_daemon.stop(cleanup=True)
+
+    # ------------------------------------------------------------------
+    # REQ-016 Regression: PUT /api/exclusions/{id} interval validation
+    # ------------------------------------------------------------------
+    @req("REQ-016")
+    def test_016b_exclusion_update_refresh_interval_validation(self) -> None:
+        """REQ-016: PUT /api/exclusions/{id} enforces interval >= 60 when legacy or active child sources exist."""
+        excl = self.client.json(
+            "POST",
+            "/api/exclusions",
+            {"name": f"cadence-excl-{uuid.uuid4().hex[:6]}"},
+        )
+        self.assertIsNone(excl.get("refresh_interval_seconds"))
+        self.assertFalse(excl.get("has_source_url"))
+        self.assertEqual(excl.get("source_count"), 0)
+        self.assertEqual(excl.get("active_source_count"), 0)
+
+        # Manual-only group rejects non-zero < 60, accepts >= 60, clears on 0
+        st_lt60, _, _ = self.client.request(
+            "PUT",
+            f"/api/exclusions/{excl['id']}",
+            json_body={"refresh_interval_seconds": 59},
+        )
+        self.assertEqual(st_lt60, 400)
+
+        upd_120 = self.client.json(
+            "PUT",
+            f"/api/exclusions/{excl['id']}",
+            {"refresh_interval_seconds": 120},
+        )
+        self.assertEqual(upd_120["refresh_interval_seconds"], 120)
+
+        cleared = self.client.json(
+            "PUT",
+            f"/api/exclusions/{excl['id']}",
+            {"refresh_interval_seconds": 0},
+        )
+        self.assertIsNone(cleared.get("refresh_interval_seconds"))
+
+        # Add active child exclusion_source without legacy source_url
+        self.upstream.set_route("/cadence-allow.txt", body="cadence.example.com\n")
+        xsrc = self.client.json(
+            "POST",
+            f"/api/exclusions/{excl['id']}/sources",
+            {
+                "name": "cadence-xsrc",
+                "source_url": self.upstream.url("/cadence-allow.txt"),
+                "is_active": True,
+            },
+        )
+
+        # Active child source rejects interval 0 and 59 fail-closed with 400
+        for bad_iv in (0, 59):
+            st_bad, _, _ = self.client.request(
+                "PUT",
+                f"/api/exclusions/{excl['id']}",
+                json_body={"refresh_interval_seconds": bad_iv},
+            )
+            self.assertEqual(st_bad, 400, f"Expected 400 for interval {bad_iv} with active child source")
+
+        # Omitting interval when previously unset defaults to 3600
+        omitted_default = self.client.json(
+            "PUT",
+            f"/api/exclusions/{excl['id']}",
+            {"description": "default-cadence"},
+        )
+        self.assertEqual(omitted_default["refresh_interval_seconds"], 3600)
+
+        # Setting >= 60 succeeds, and subsequent omit preserves it
+        set_300 = self.client.json(
+            "PUT",
+            f"/api/exclusions/{excl['id']}",
+            {"refresh_interval_seconds": 300},
+        )
+        self.assertEqual(set_300["refresh_interval_seconds"], 300)
+        preserved = self.client.json(
+            "PUT",
+            f"/api/exclusions/{excl['id']}",
+            {"description": "preserved-cadence"},
+        )
+        self.assertEqual(preserved["refresh_interval_seconds"], 300)
+
+        # Deactivating child source allows 0 to clear interval
+        self.client.json(
+            "PUT",
+            f"/api/exclusion-sources/{xsrc['id']}",
+            {"is_active": False},
+        )
+        cleared_after_deact = self.client.json(
+            "PUT",
+            f"/api/exclusions/{excl['id']}",
+            {"refresh_interval_seconds": 0},
+        )
+        self.assertIsNone(cleared_after_deact.get("refresh_interval_seconds"))
+
+        # Legacy source_url rejects 0 and accepts >= 60
+        st_legacy_zero, _, _ = self.client.request(
+            "PUT",
+            f"/api/exclusions/{excl['id']}",
+            json_body={
+                "source_url": self.upstream.url("/cadence-allow.txt"),
+                "refresh_interval_seconds": 0,
+            },
+        )
+        self.assertEqual(st_legacy_zero, 400)
+        legacy_ok = self.client.json(
+            "PUT",
+            f"/api/exclusions/{excl['id']}",
+            {
+                "source_url": self.upstream.url("/cadence-allow.txt"),
+                "refresh_interval_seconds": 90,
+            },
+        )
+        self.assertEqual(legacy_ok["refresh_interval_seconds"], 90)

@@ -7,16 +7,20 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Weak};
 
-use sea_orm::{DatabaseConnection, EntityTrait};
+use sea_orm::{ColumnTrait, DatabaseConnection, EntityTrait, QueryFilter, QuerySelect};
 use tokio::sync::{Mutex, RwLock};
 use uuid::Uuid;
 
 use crate::decompress::decode_snapshot_gzip;
 use crate::domain::{RpzRules, init_public_suffixes, is_exportable_domain, strict_ancestors};
-use crate::entities::prelude::{
-    ExclusionEntry, ExclusionGroup, ExclusionSnapshot, ExclusionSource, ExclusionSourceSnapshot,
-    ExportEndpoint, ExportEndpointExclusion, ExportEndpointGroup, ListGroup, ListSource,
-    SourceSnapshot,
+use crate::entities::{
+    exclusion_entry, exclusion_group, exclusion_source, export_endpoint_exclusion,
+    export_endpoint_group, list_group, list_source,
+    prelude::{
+        ExclusionEntry, ExclusionGroup, ExclusionSnapshot, ExclusionSource,
+        ExclusionSourceSnapshot, ExportEndpoint, ExportEndpointExclusion, ExportEndpointGroup,
+        ListGroup, ListSource, SourceSnapshot,
+    },
 };
 use crate::error::AppError;
 use crate::formats::{
@@ -1025,86 +1029,149 @@ struct CompileInputs {
     ep_excl_map: HashMap<Uuid, Vec<Uuid>>,
 }
 
-async fn load_compile_inputs(db: &DatabaseConnection) -> Result<CompileInputs, AppError> {
-    let groups = ListGroup::find().all(db).await?;
-    let sources = ListSource::find().all(db).await?;
-    let excl_groups = ExclusionGroup::find().all(db).await?;
-    let excl_entries = ExclusionEntry::find().all(db).await?;
-    let excl_sources = ExclusionSource::find().all(db).await?;
-    let endpoints = ExportEndpoint::find().all(db).await?;
-    let ep_groups = ExportEndpointGroup::find().all(db).await?;
-    let ep_excls = ExportEndpointExclusion::find().all(db).await?;
+struct ExclusionCompileInputs {
+    active_excl_ids: HashSet<Uuid>,
+    global_excl_ids: HashSet<Uuid>,
+    legacy_excl_url_ids: HashSet<Uuid>,
+    manual_excl_by_group: HashMap<Uuid, Vec<(String, bool)>>,
+    excl_sources_by_group: HashMap<Uuid, Vec<Uuid>>,
+}
 
-    let active_group_ids: HashSet<Uuid> = groups
-        .iter()
-        .filter(|group| group.is_active)
-        .map(|group| group.id)
-        .collect();
-    let endpoint_slugs = unique_slugs(endpoints.iter().map(|ep| (ep.id, ep.name.as_str())));
-    let sources_by_group = active_sources_by_group(&active_group_ids, sources);
+async fn load_exclusion_compile_inputs(
+    db: &DatabaseConnection,
+) -> Result<ExclusionCompileInputs, AppError> {
+    let excl_groups = ExclusionGroup::find()
+        .select_only()
+        .column(exclusion_group::Column::Id)
+        .column(exclusion_group::Column::IsGlobal)
+        .column(exclusion_group::Column::SourceUrl)
+        .filter(exclusion_group::Column::IsActive.eq(true))
+        .into_tuple::<(Uuid, bool, Option<String>)>()
+        .all(db)
+        .await?;
+    let excl_entries = ExclusionEntry::find()
+        .select_only()
+        .column(exclusion_entry::Column::ExclusionGroupId)
+        .column(exclusion_entry::Column::Domain)
+        .column(exclusion_entry::Column::MatchSubdomains)
+        .into_tuple::<(Uuid, String, bool)>()
+        .all(db)
+        .await?;
+    let excl_sources = ExclusionSource::find()
+        .select_only()
+        .column(exclusion_source::Column::Id)
+        .column(exclusion_source::Column::ExclusionGroupId)
+        .filter(exclusion_source::Column::IsActive.eq(true))
+        .into_tuple::<(Uuid, Uuid)>()
+        .all(db)
+        .await?;
 
-    let active_excl_ids: HashSet<Uuid> = excl_groups
-        .iter()
-        .filter(|eg| eg.is_active)
-        .map(|eg| eg.id)
-        .collect();
+    let active_excl_ids: HashSet<Uuid> = excl_groups.iter().map(|(id, _, _)| *id).collect();
     let global_excl_ids: HashSet<Uuid> = excl_groups
         .iter()
-        .filter(|eg| eg.is_global && eg.is_active)
-        .map(|eg| eg.id)
+        .filter(|(_, is_global, _)| *is_global)
+        .map(|(id, _, _)| *id)
         .collect();
     let legacy_excl_url_ids: HashSet<Uuid> = excl_groups
         .iter()
-        .filter(|eg| eg.is_active && eg.source_url.is_some())
-        .map(|eg| eg.id)
+        .filter(|(_, _, source_url)| source_url.is_some())
+        .map(|(id, _, _)| *id)
         .collect();
 
     let mut manual_excl_by_group: HashMap<Uuid, Vec<(String, bool)>> = HashMap::new();
-    for entry in excl_entries {
+    for (group_id, domain, match_subdomains) in excl_entries {
         manual_excl_by_group
-            .entry(entry.exclusion_group_id)
+            .entry(group_id)
             .or_default()
-            .push((entry.domain, entry.match_subdomains));
+            .push((domain, match_subdomains));
     }
 
     let mut excl_sources_by_group: HashMap<Uuid, Vec<Uuid>> = HashMap::new();
-    for esrc in excl_sources
+    for (src_id, group_id) in excl_sources
         .into_iter()
-        .filter(|src| src.is_active && active_excl_ids.contains(&src.exclusion_group_id))
+        .filter(|(_, group_id)| active_excl_ids.contains(group_id))
     {
         excl_sources_by_group
-            .entry(esrc.exclusion_group_id)
+            .entry(group_id)
             .or_default()
-            .push(esrc.id);
+            .push(src_id);
     }
 
+    Ok(ExclusionCompileInputs {
+        active_excl_ids,
+        global_excl_ids,
+        legacy_excl_url_ids,
+        manual_excl_by_group,
+        excl_sources_by_group,
+    })
+}
+
+async fn load_compile_inputs(db: &DatabaseConnection) -> Result<CompileInputs, AppError> {
+    let active_group_ids: HashSet<Uuid> = ListGroup::find()
+        .select_only()
+        .column(list_group::Column::Id)
+        .filter(list_group::Column::IsActive.eq(true))
+        .into_tuple::<Uuid>()
+        .all(db)
+        .await?
+        .into_iter()
+        .collect();
+    let sources = ListSource::find()
+        .select_only()
+        .column(list_source::Column::Id)
+        .column(list_source::Column::GroupId)
+        .column(list_source::Column::Name)
+        .filter(list_source::Column::IsActive.eq(true))
+        .into_tuple::<(Uuid, Uuid, String)>()
+        .all(db)
+        .await?;
+    let excl = load_exclusion_compile_inputs(db).await?;
+    let endpoints = ExportEndpoint::find().all(db).await?;
+    let ep_groups = ExportEndpointGroup::find()
+        .select_only()
+        .column(export_endpoint_group::Column::EndpointId)
+        .column(export_endpoint_group::Column::ListGroupId)
+        .into_tuple::<(Uuid, Uuid)>()
+        .all(db)
+        .await?;
+    let ep_excls = ExportEndpointExclusion::find()
+        .select_only()
+        .column(export_endpoint_exclusion::Column::EndpointId)
+        .column(export_endpoint_exclusion::Column::ExclusionGroupId)
+        .into_tuple::<(Uuid, Uuid)>()
+        .all(db)
+        .await?;
+
+    let endpoint_slugs = unique_slugs(endpoints.iter().map(|ep| (ep.id, ep.name.as_str())));
+    let sources_by_group = active_sources_by_group(&active_group_ids, sources);
+
     let mut ep_group_map: HashMap<Uuid, Vec<Uuid>> = HashMap::new();
-    for link in ep_groups {
+    for (endpoint_id, list_group_id) in ep_groups {
         ep_group_map
-            .entry(link.endpoint_id)
+            .entry(endpoint_id)
             .or_default()
-            .push(link.list_group_id);
+            .push(list_group_id);
     }
 
     let mut ep_excl_map: HashMap<Uuid, Vec<Uuid>> = HashMap::new();
-    for link in ep_excls
+    for (endpoint_id, exclusion_group_id) in ep_excls
         .into_iter()
-        .filter(|link| active_excl_ids.contains(&link.exclusion_group_id))
+        .filter(|(_, exclusion_group_id)| excl.active_excl_ids.contains(exclusion_group_id))
     {
         ep_excl_map
-            .entry(link.endpoint_id)
+            .entry(endpoint_id)
             .or_default()
-            .push(link.exclusion_group_id);
+            .push(exclusion_group_id);
     }
 
     Ok(CompileInputs {
         endpoints,
         endpoint_slugs,
         sources_by_group,
-        global_excl_ids,
-        legacy_excl_url_ids,
-        manual_excl_by_group,
-        excl_sources_by_group,
+        global_excl_ids: excl.global_excl_ids,
+        legacy_excl_url_ids: excl.legacy_excl_url_ids,
+        manual_excl_by_group: excl.manual_excl_by_group,
+        excl_sources_by_group: excl.excl_sources_by_group,
         ep_group_map,
         ep_excl_map,
     })
@@ -1112,17 +1179,14 @@ async fn load_compile_inputs(db: &DatabaseConnection) -> Result<CompileInputs, A
 
 fn active_sources_by_group(
     active_group_ids: &HashSet<Uuid>,
-    sources: Vec<crate::entities::list_source::Model>,
+    sources: Vec<(Uuid, Uuid, String)>,
 ) -> HashMap<Uuid, Vec<(Uuid, String)>> {
     let mut by_group: HashMap<_, Vec<_>> = HashMap::new();
-    for src in sources
+    for (id, group_id, name) in sources
         .into_iter()
-        .filter(|src| src.is_active && active_group_ids.contains(&src.group_id))
+        .filter(|(_, group_id, _)| active_group_ids.contains(group_id))
     {
-        by_group
-            .entry(src.group_id)
-            .or_default()
-            .push((src.id, src.name));
+        by_group.entry(group_id).or_default().push((id, name));
     }
     by_group
 }
@@ -1210,10 +1274,11 @@ fn build_compiled_endpoint(
     ctx: &CompileContext<'_>,
 ) -> CachedEndpoint {
     let (exact_excl, sub_excl) = endpoint_exclusions(ep.id, ctx);
-    let mut candidate_exact = BTreeSet::new();
-    let mut candidate_wildcard = BTreeSet::new();
-    let mut rpz_rules = RpzRules::default();
-    let mut generic = BTreeSet::new();
+    let mut candidate_exact: BTreeSet<&str> = BTreeSet::new();
+    let mut candidate_wildcard: BTreeSet<&str> = BTreeSet::new();
+    let mut rpz_exact: BTreeSet<&str> = BTreeSet::new();
+    let mut rpz_wildcard: BTreeSet<&str> = BTreeSet::new();
+    let mut generic: BTreeSet<&str> = BTreeSet::new();
     let mut categories = BTreeMap::<_, Vec<_>>::new();
     let group_ids = ctx.ep_group_map.get(&ep.id).cloned().unwrap_or_default();
 
@@ -1234,23 +1299,21 @@ fn build_compiled_endpoint(
         if let Some(snap) = ctx.source_blobs.get(sid) {
             category.push(Arc::clone(&snap.exact));
             category.push(Arc::clone(&snap.wildcard));
-            candidate_exact.extend(snap.exact.iter().cloned());
-            candidate_wildcard.extend(snap.wildcard.iter().cloned());
-            rpz_rules.exact.extend(snap.rpz_rules.exact.iter().cloned());
-            rpz_rules
-                .wildcard
-                .extend(snap.rpz_rules.wildcard.iter().cloned());
+            candidate_exact.extend(snap.exact.iter().map(String::as_str));
+            candidate_wildcard.extend(snap.wildcard.iter().map(String::as_str));
+            rpz_exact.extend(snap.rpz_rules.exact.iter().map(String::as_str));
+            rpz_wildcard.extend(snap.rpz_rules.wildcard.iter().map(String::as_str));
             generic.extend(
                 snap.exact
                     .iter()
                     .filter(|domain| !snap.rpz_rules.exact.contains(*domain))
-                    .cloned(),
+                    .map(String::as_str),
             );
             generic.extend(
                 snap.wildcard
                     .iter()
                     .filter(|domain| !snap.rpz_rules.wildcard.contains(*domain))
-                    .cloned(),
+                    .map(String::as_str),
             );
         }
     }
@@ -1263,7 +1326,8 @@ fn build_compiled_endpoint(
         ctx.protected_suffixes,
     );
     let rpz = Arc::new(compile_rpz(
-        rpz_rules,
+        rpz_exact,
+        rpz_wildcard,
         &generic,
         &exact_excl,
         &sub_excl,
@@ -1315,35 +1379,34 @@ impl CompiledRpz {
     }
 }
 
-fn compile_rpz(
-    rules: RpzRules,
-    generic: &BTreeSet<String>,
+fn compile_rpz<'a>(
+    mut exact: BTreeSet<&'a str>,
+    mut wildcard: BTreeSet<&'a str>,
+    generic: &BTreeSet<&'a str>,
     exact_excl: &HashSet<String>,
     sub_excl: &HashSet<String>,
     protected: &BTreeSet<String>,
 ) -> CompiledRpz {
-    let mut exact = rules.exact;
-    let mut wildcard = rules.wildcard;
-    exact.extend(generic.iter().cloned());
+    exact.extend(generic.iter().copied());
     // RPZ wildcard records exclude their own apex, so only subtree exclusions remove them.
-    wildcard.extend(generic.iter().cloned());
+    wildcard.extend(generic.iter().copied());
     let valid = |domain: &str| is_exportable_domain(domain, protected);
-    let mut omitted = HashSet::new();
-    exact.retain(|domain| {
+    let mut omitted: HashSet<&'a str> = HashSet::new();
+    exact.retain(|&domain| {
         valid(domain)
             && if is_domain_excluded(domain, exact_excl, sub_excl) {
-                omitted.insert(domain.clone());
+                omitted.insert(domain);
                 false
             } else {
                 true
             }
     });
-    wildcard.retain(|domain| {
+    wildcard.retain(|&domain| {
         valid(domain)
             && if sub_excl.contains(domain)
                 || has_strict_ancestor(domain, |parent| sub_excl.contains(parent))
             {
-                omitted.insert(domain.clone());
+                omitted.insert(domain);
                 false
             } else {
                 true
@@ -1356,22 +1419,24 @@ fn compile_rpz(
         .union(&wildcard)
         .filter(|domain| !has_strict_ancestor(domain, |parent| wildcard.contains(parent)))
         .count();
-    let exact = exact
+    let exact: Vec<String> = exact
         .into_iter()
         .filter(|domain| !has_strict_ancestor(domain, |parent| wildcard.contains(parent)))
+        .map(str::to_owned)
         .collect();
-    let reduced_wildcard = wildcard
+    let reduced_wildcard: Vec<String> = wildcard
         .iter()
-        .filter(|domain| {
-            exact_excl.contains(*domain)
+        .filter(|&&domain| {
+            exact_excl.contains(domain)
                 || !has_strict_ancestor(domain, |parent| wildcard.contains(parent))
         })
-        .cloned()
+        .copied()
+        .map(str::to_owned)
         .collect();
     let excluded_count = omitted.len()
         + exceptions
             .iter()
-            .filter(|rule| !omitted.contains(&rule.domain))
+            .filter(|rule| !omitted.contains(rule.domain.as_str()))
             .count();
     CompiledRpz {
         exact,
@@ -1409,9 +1474,11 @@ where
     S1: std::hash::BuildHasher,
     S2: std::hash::BuildHasher,
 {
+    let exact_refs: BTreeSet<&str> = candidate_exact.iter().map(String::as_str).collect();
+    let wildcard_refs: BTreeSet<&str> = candidate_wildcard.iter().map(String::as_str).collect();
     compile_domain_sets_protected(
-        candidate_exact,
-        candidate_wildcard,
+        &exact_refs,
+        &wildcard_refs,
         exact_exclusions,
         subdomain_exclusions,
         &BTreeSet::new(),
@@ -1419,8 +1486,8 @@ where
 }
 
 fn compile_domain_sets_protected<S1: std::hash::BuildHasher, S2: std::hash::BuildHasher>(
-    candidate_exact: &BTreeSet<String>,
-    candidate_wildcard: &BTreeSet<String>,
+    candidate_exact: &BTreeSet<&str>,
+    candidate_wildcard: &BTreeSet<&str>,
     exact_exclusions: &HashSet<String, S1>,
     subdomain_exclusions: &HashSet<String, S2>,
     protected: &BTreeSet<String>,
@@ -1428,14 +1495,14 @@ fn compile_domain_sets_protected<S1: std::hash::BuildHasher, S2: std::hash::Buil
     let mut kept_all = Vec::new();
     let mut omitted = HashSet::new();
 
-    for dom in candidate_exact.union(candidate_wildcard) {
+    for &dom in candidate_exact.union(candidate_wildcard) {
         if !is_exportable_domain(dom, protected) {
             continue;
         }
         if is_domain_excluded(dom, exact_exclusions, subdomain_exclusions) {
-            omitted.insert(dom.as_str());
+            omitted.insert(dom);
         } else {
-            kept_all.push(dom.as_str());
+            kept_all.push(dom);
         }
     }
 
@@ -1649,9 +1716,11 @@ mod tests {
             "example.net".to_owned(),
             "example.com".to_owned(),
         ]);
+        let exact_refs: BTreeSet<&str> = exact.iter().map(String::as_str).collect();
+        let wildcard_refs: BTreeSet<&str> = wildcard.iter().map(String::as_str).collect();
         let sets = compile_domain_sets_protected(
-            &exact,
-            &wildcard,
+            &exact_refs,
+            &wildcard_refs,
             &HashSet::new(),
             &HashSet::new(),
             &protected,
@@ -1685,10 +1754,8 @@ mod tests {
         let solo_parent = "apex.example.net".to_owned();
         let solo_child = "child.apex.example.net".to_owned();
         let rpz = compile_rpz(
-            RpzRules {
-                exact: BTreeSet::from([parent.clone(), solo_parent.clone(), solo_child.clone()]),
-                wildcard: BTreeSet::from([parent.clone()]),
-            },
+            BTreeSet::from([parent.as_str(), solo_parent.as_str(), solo_child.as_str()]),
+            BTreeSet::from([parent.as_str()]),
             &BTreeSet::new(),
             &HashSet::from([parent.clone()]),
             &HashSet::new(),
@@ -1711,12 +1778,10 @@ mod tests {
     fn rpz_wildcard_only_owner_emits_apex_only_passthrough() -> io::Result<()> {
         let domain = "wild.example.test".to_owned();
         let rpz = compile_rpz(
-            RpzRules {
-                wildcard: BTreeSet::from([domain.clone()]),
-                ..RpzRules::default()
-            },
+            BTreeSet::new(),
+            BTreeSet::from([domain.as_str()]),
             &BTreeSet::new(),
-            &HashSet::from([domain]),
+            &HashSet::from([domain.clone()]),
             &HashSet::new(),
             &BTreeSet::new(),
         );
@@ -1736,7 +1801,7 @@ mod tests {
             time::OffsetDateTime::UNIX_EPOCH,
         )?;
         let records: Vec<_> = feed
-            .body
+            .body_str()
             .lines()
             .filter(|line| line.contains(" CNAME "))
             .collect();
