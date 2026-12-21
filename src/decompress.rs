@@ -1,6 +1,7 @@
 //! Bounded streaming decompression (`.gz`, `.bz2`, `.zip`, plain text) and gzip snapshot codec.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::fmt::Write as _;
 use std::io::{Read, Write};
 
 use flate2::Compression;
@@ -258,7 +259,117 @@ pub(crate) fn canonical_snapshot(
     rpz: &RpzRules,
     limit_bytes: u64,
 ) -> Result<String, DecompressError> {
+    canonical_snapshot_with_categories(exact, wildcard, rpz, &BTreeMap::new(), limit_bytes)
+}
+
+fn is_valid_category_slug(slug: &str) -> bool {
+    !slug.is_empty()
+        && slug.len() <= 64
+        && !slug.starts_with('-')
+        && !slug.ends_with('-')
+        && slug
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+}
+
+fn append_index_range(out: &mut String, start: usize, end: usize) {
+    if !out.is_empty() {
+        out.push(',');
+    }
+    if start == end {
+        let _ = write!(out, "{start}");
+    } else {
+        let _ = write!(out, "{start}-{end}");
+    }
+}
+
+fn encode_index_ranges(indices: &[usize]) -> String {
+    let mut out = String::new();
+    let mut iter = indices.iter().copied();
+    let Some(mut start) = iter.next() else {
+        return out;
+    };
+    let mut end = start;
+    for idx in iter {
+        if idx == end + 1 {
+            end = idx;
+        } else {
+            append_index_range(&mut out, start, end);
+            start = idx;
+            end = idx;
+        }
+    }
+    append_index_range(&mut out, start, end);
+    out
+}
+
+fn decode_index_ranges(
+    ranges: &str,
+    base_domains: &[&str],
+) -> Result<Vec<String>, DecompressError> {
+    if ranges.is_empty() {
+        return Err(DecompressError::CorruptStream(
+            "empty @catidx range list".to_owned(),
+        ));
+    }
+    let mut out = Vec::new();
+    let mut seen = HashSet::new();
+    for token in ranges.split(',') {
+        let (start, end) = if let Some((s, e)) = token.split_once('-') {
+            let start = s.parse::<usize>().map_err(|_| {
+                DecompressError::CorruptStream("invalid @catidx range start".to_owned())
+            })?;
+            let end = e.parse::<usize>().map_err(|_| {
+                DecompressError::CorruptStream("invalid @catidx range end".to_owned())
+            })?;
+            (start, end)
+        } else {
+            let idx = token
+                .parse::<usize>()
+                .map_err(|_| DecompressError::CorruptStream("invalid @catidx index".to_owned()))?;
+            (idx, idx)
+        };
+        if start > end || end >= base_domains.len() {
+            return Err(DecompressError::CorruptStream(
+                "@catidx index out of bounds".to_owned(),
+            ));
+        }
+        for (idx, domain) in base_domains.iter().enumerate().take(end + 1).skip(start) {
+            if seen.insert(idx) {
+                out.push((*domain).to_owned());
+            }
+        }
+    }
+    Ok(out)
+}
+
+pub(crate) fn canonical_snapshot_with_categories(
+    exact: &BTreeSet<String>,
+    wildcard: &BTreeSet<String>,
+    rpz: &RpzRules,
+    categories: &BTreeMap<String, BTreeSet<String>>,
+    limit_bytes: u64,
+) -> Result<String, DecompressError> {
     let mut canonical = String::new();
+    let push_checked = |buf: &mut String, prefix: &str, value: &str| {
+        let len = buf.len() + prefix.len() + value.len() + 1;
+        if u64::try_from(len).unwrap_or(u64::MAX) > limit_bytes {
+            return Err(DecompressError::TooLarge {
+                flag: StreamFlag::DecompressedTooLarge,
+                limit_bytes,
+            });
+        }
+        buf.push_str(prefix);
+        buf.push_str(value);
+        buf.push('\n');
+        Ok(())
+    };
+    let mut domain_to_idx: HashMap<&str, usize> = if categories.len() >= 2 {
+        HashMap::with_capacity(wildcard.len() + exact.len())
+    } else {
+        HashMap::new()
+    };
+    let mut next_idx = 0usize;
     for (domains, native, default_prefix, native_prefix) in [
         (wildcard, &rpz.wildcard, "*.", "+"),
         (exact, &rpz.exact, "", "="),
@@ -269,16 +380,29 @@ pub(crate) fn canonical_snapshot(
             } else {
                 default_prefix
             };
-            let len = canonical.len() + prefix.len() + domain.len() + 1;
-            if u64::try_from(len).unwrap_or(u64::MAX) > limit_bytes {
-                return Err(DecompressError::TooLarge {
-                    flag: StreamFlag::DecompressedTooLarge,
-                    limit_bytes,
-                });
+            push_checked(&mut canonical, prefix, domain)?;
+            if categories.len() >= 2 {
+                domain_to_idx.entry(domain.as_str()).or_insert(next_idx);
+                next_idx += 1;
             }
-            canonical.push_str(prefix);
-            canonical.push_str(domain);
-            canonical.push('\n');
+        }
+    }
+    if categories.len() >= 2 {
+        for (cat_slug, domains) in categories {
+            if domains.is_empty() {
+                continue;
+            }
+            let mut indices: Vec<usize> = domains
+                .iter()
+                .filter_map(|domain| domain_to_idx.get(domain.as_str()).copied())
+                .collect();
+            if indices.is_empty() {
+                continue;
+            }
+            indices.sort_unstable();
+            indices.dedup();
+            let encoded = format!("{cat_slug}={}", encode_index_ranges(&indices));
+            push_checked(&mut canonical, "@catidx:", &encoded)?;
         }
     }
     Ok(canonical)
@@ -307,12 +431,25 @@ pub fn decompress_snapshot_gzip(
 }
 
 pub(crate) type DecodedSnapshot = (Vec<String>, Vec<String>, RpzRules);
+pub(crate) type SnapshotCategories = BTreeMap<String, Vec<String>>;
+pub(crate) type DecodedSnapshotWithCategories =
+    (Vec<String>, Vec<String>, RpzRules, SnapshotCategories);
 
 pub(crate) fn decode_snapshot_gzip(
     gzip_bytes: &[u8],
     max_bytes: u64,
     expected_digest: Option<&str>,
 ) -> Result<DecodedSnapshot, DecompressError> {
+    let (exact, wildcard, rpz, _) =
+        decode_snapshot_gzip_with_categories(gzip_bytes, max_bytes, expected_digest)?;
+    Ok((exact, wildcard, rpz))
+}
+
+pub(crate) fn decode_snapshot_gzip_with_categories(
+    gzip_bytes: &[u8],
+    max_bytes: u64,
+    expected_digest: Option<&str>,
+) -> Result<DecodedSnapshotWithCategories, DecompressError> {
     if gzip_bytes.is_empty() {
         return Err(DecompressError::CorruptStream(
             "missing snapshot gzip stream".to_owned(),
@@ -329,7 +466,40 @@ pub(crate) fn decode_snapshot_gzip(
     let mut exact = Vec::new();
     let mut wildcard = Vec::new();
     let mut rpz = RpzRules::default();
-    for line in text.lines().map(str::trim).filter(|line| !line.is_empty()) {
+    let mut categories: SnapshotCategories = BTreeMap::new();
+    let mut deferred_cat_indices: Vec<(&str, &str)> = Vec::new();
+    let mut in_legacy_cat_section = false;
+    for raw_line in text.lines() {
+        let line = raw_line.trim();
+        if line.is_empty() {
+            continue;
+        }
+        if let Some(rest) = line.strip_prefix("@catidx:") {
+            in_legacy_cat_section = false;
+            let (slug, ranges) = rest.split_once('=').ok_or_else(|| {
+                DecompressError::CorruptStream("malformed @catidx line: missing '='".to_owned())
+            })?;
+            if !is_valid_category_slug(slug) {
+                return Err(DecompressError::CorruptStream(format!(
+                    "invalid category slug in @catidx: '{slug}'"
+                )));
+            }
+            deferred_cat_indices.push((slug, ranges));
+            continue;
+        }
+        if let Some(cat_slug) = line.strip_prefix("@cat:") {
+            let trimmed = cat_slug.trim();
+            if !is_valid_category_slug(trimmed) {
+                return Err(DecompressError::CorruptStream(format!(
+                    "invalid category slug in @cat: '{trimmed}'"
+                )));
+            }
+            in_legacy_cat_section = true;
+            continue;
+        }
+        if in_legacy_cat_section {
+            continue;
+        }
         if let Some(domain) = line.strip_prefix('=') {
             rpz.exact.insert(domain.to_owned());
             exact.push(domain.to_owned());
@@ -342,7 +512,21 @@ pub(crate) fn decode_snapshot_gzip(
             exact.push(line.to_owned());
         }
     }
-    Ok((exact, wildcard, rpz))
+    if !deferred_cat_indices.is_empty() {
+        let base_domains: Vec<&str> = wildcard
+            .iter()
+            .chain(exact.iter())
+            .map(String::as_str)
+            .collect();
+        for (slug, ranges) in deferred_cat_indices {
+            let domains = decode_index_ranges(ranges, &base_domains)?;
+            categories
+                .entry(slug.to_owned())
+                .or_default()
+                .extend(domains);
+        }
+    }
+    Ok((exact, wildcard, rpz, categories))
 }
 
 #[cfg(test)]
@@ -602,6 +786,156 @@ mod tests {
             decode_snapshot_gzip(&gzip, limit, Some(&digest))?,
             (vec![domain.clone()], vec![domain], rules)
         );
+        Ok(())
+    }
+
+    #[test]
+    fn canonical_snapshot_categories_roundtrip_and_legacy_compat() -> TestResult {
+        let exact = BTreeSet::from(["ads.example.com".to_owned(), "game.example.org".to_owned()]);
+        let wildcard = BTreeSet::from(["wild.example.net".to_owned()]);
+        let mut categories = BTreeMap::new();
+        categories.insert(
+            "ads".to_owned(),
+            BTreeSet::from(["ads.example.com".to_owned()]),
+        );
+        categories.insert(
+            "game".to_owned(),
+            BTreeSet::from(["game.example.org".to_owned(), "wild.example.net".to_owned()]),
+        );
+
+        let canonical = canonical_snapshot_with_categories(
+            &exact,
+            &wildcard,
+            &RpzRules::default(),
+            &categories,
+            u64::MAX,
+        )?;
+        // Order: wildcard[0] = wild.example.net, exact[1] = ads.example.com, exact[2] = game.example.org
+        assert!(canonical.contains("@catidx:ads=1\n"));
+        assert!(canonical.contains("@catidx:game=0,2\n"));
+        assert!(!canonical.contains("@cat:"));
+
+        // Ensure snapshot size does not duplicate domain strings (well under 2x base size).
+        let base_only = canonical_snapshot_with_categories(
+            &exact,
+            &wildcard,
+            &RpzRules::default(),
+            &BTreeMap::new(),
+            u64::MAX,
+        )?;
+        assert!(
+            canonical.len() < base_only.len() * 2,
+            "compact @catidx snapshot ({}) must stay well below 2x base ({})",
+            canonical.len(),
+            base_only.len()
+        );
+
+        let limit = u64::try_from(canonical.len())?;
+        assert_eq!(
+            canonical_snapshot_with_categories(
+                &exact,
+                &wildcard,
+                &RpzRules::default(),
+                &categories,
+                limit - 1,
+            )
+            .expect_err("limit enforced on category section")
+            .flag(),
+            Some(StreamFlag::DecompressedTooLarge)
+        );
+
+        let gzip = gzip_canonical(&canonical)?;
+        let digest = sha256_hex(canonical.as_bytes());
+        let (dec_exact, dec_wild, _, dec_cats) =
+            decode_snapshot_gzip_with_categories(&gzip, limit, Some(&digest))?;
+        assert_eq!(dec_exact, vec!["ads.example.com", "game.example.org"]);
+        assert_eq!(dec_wild, vec!["wild.example.net"]);
+        assert_eq!(
+            dec_cats.get("ads").map(Vec::as_slice),
+            Some(&["ads.example.com".to_owned()][..])
+        );
+        assert_eq!(
+            dec_cats.get("game").map(Vec::as_slice),
+            Some(&["wild.example.net".to_owned(), "game.example.org".to_owned()][..])
+        );
+
+        // Public helper ignores @catidx: metadata section and returns only base exact/wildcard sets.
+        let (pub_exact, pub_wild) = decompress_snapshot_gzip(&gzip, limit)?;
+        assert_eq!(pub_exact, vec!["ads.example.com", "game.example.org"]);
+        assert_eq!(pub_wild, vec!["wild.example.net"]);
+
+        // Legacy snapshots without @catidx: decode with empty categories.
+        let (legacy_gz, legacy_digest) = compress_snapshot_gzip(&exact, &wildcard)?;
+        let (leg_exact, leg_wild, _, leg_cats) =
+            decode_snapshot_gzip_with_categories(&legacy_gz, 4096, Some(&legacy_digest))?;
+        assert_eq!(leg_exact, vec!["ads.example.com", "game.example.org"]);
+        assert_eq!(leg_wild, vec!["wild.example.net"]);
+        assert!(leg_cats.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn compact_catidx_avoids_duplication_and_rejects_malformed_metadata() -> TestResult {
+        let mut exact = BTreeSet::new();
+        let mut ads = BTreeSet::new();
+        let mut tracking = BTreeSet::new();
+        for i in 0..200 {
+            let domain = format!("sub{i:03}.very-long-tracker-domain.example.com");
+            exact.insert(domain.clone());
+            if i < 120 {
+                ads.insert(domain.clone());
+            }
+            if i >= 80 {
+                tracking.insert(domain);
+            }
+        }
+        let mut categories = BTreeMap::new();
+        categories.insert("ads".to_owned(), ads);
+        categories.insert("tracking".to_owned(), tracking);
+
+        let base = canonical_snapshot_with_categories(
+            &exact,
+            &BTreeSet::new(),
+            &RpzRules::default(),
+            &BTreeMap::new(),
+            u64::MAX,
+        )?;
+        let with_cats = canonical_snapshot_with_categories(
+            &exact,
+            &BTreeSet::new(),
+            &RpzRules::default(),
+            &categories,
+            u64::MAX,
+        )?;
+        assert!(with_cats.len() < base.len() + 64);
+
+        let gz = gzip_canonical(&with_cats)?;
+        let (_, _, _, decoded_cats) = decode_snapshot_gzip_with_categories(&gz, u64::MAX, None)?;
+        assert_eq!(decoded_cats.get("ads").map(Vec::len), Some(120));
+        assert_eq!(decoded_cats.get("tracking").map(Vec::len), Some(120));
+
+        // Reject invalid slug, out-of-bounds index, empty lines must not corrupt base/cat parsing.
+        for bad in [
+            "a.example\n@catidx:BAD_SLUG=0\n",
+            "a.example\n@catidx:ads=0-5\n",
+            "a.example\n@catidx:ads=abc\n",
+            "a.example\n@cat:INVALID/SLUG\n",
+            "a.example\n@catidx:ads\n",
+        ] {
+            let bad_gz = gzip_canonical(bad)?;
+            assert!(
+                decode_snapshot_gzip_with_categories(&bad_gz, 4096, None).is_err(),
+                "expected error for malformed snapshot: {bad:?}"
+            );
+        }
+
+        // Empty lines in legacy @cat: section must not reset state and leak category domains into base.
+        let legacy_with_blank = "base.example\n@cat:ads\n\nleaked.example\n";
+        let legacy_gz = gzip_canonical(legacy_with_blank)?;
+        let (leg_exact, leg_wild, _, _) =
+            decode_snapshot_gzip_with_categories(&legacy_gz, 4096, None)?;
+        assert_eq!(leg_exact, vec!["base.example"]);
+        assert_eq!(leg_wild, Vec::<String>::new());
         Ok(())
     }
 }

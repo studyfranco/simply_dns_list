@@ -1783,3 +1783,149 @@ class ApiBlackboxTests(unittest.TestCase):
             },
         )
         self.assertEqual(legacy_ok["refresh_interval_seconds"], 90)
+
+    @req("REQ-013", "REQ-014")
+    def test_013_014_ut1_multicategory_and_category_filter(self) -> None:
+        """REQ-013/014: Multi-category UT1 TAR archive ingestion, SquidGuard members, and ?category= filtering."""
+        suffix = uuid.uuid4().hex[:6]
+        grp = self.client.json("POST", "/api/groups", {"name": f"ut1-cat-grp-{suffix}"})
+
+        tar_gz = _make_tar_bytes(
+            [
+                ("cat-game/domains", b"alpha.example.test\ngame2.example.test\n", tarfile.REGTYPE.decode(), None),
+                ("cat-ads/domains", b"beta.example.org\n", tarfile.REGTYPE.decode(), None),
+                ("cat-game/usage", b"ignored-usage.example.test\n", tarfile.REGTYPE.decode(), None),
+                ("README.md", b"ignored-readme.example.org\n", tarfile.REGTYPE.decode(), None),
+            ],
+            compression="gz",
+        )
+        route = f"/ut1-multi-{suffix}.tar.gz"
+        self.upstream.set_route(route, body=tar_gz)
+
+        ut1_src = self.client.json(
+            "POST",
+            f"/api/groups/{grp['id']}/sources",
+            {
+                "name": "UT1",
+                "source_kind": "REMOTE_URL",
+                "source_url": self.upstream.url(route),
+            },
+        )
+        sync_res = self.client.json("POST", f"/api/sources/{ut1_src['id']}/refresh")
+        self.assertEqual(sync_res["status"], "SUCCESS", f"UT1 sync failed: {sync_res}")
+
+        self.client.json(
+            "POST",
+            f"/api/groups/{grp['id']}/sources",
+            {
+                "name": "singlefeed",
+                "source_kind": "MANUAL",
+                "manual_content": "single.example.net\n",
+            },
+        )
+
+        ep = self.client.json(
+            "POST",
+            "/api/endpoints",
+            {
+                "name": f"ut1-cat-ep-{suffix}",
+                "default_format": "squid",
+                "group_ids": [grp["id"]],
+                "include_header_comments": False,
+            },
+        )
+        token_path = ep["feed_path"].rsplit("/", 1)[0]
+
+        # Unfiltered SquidGuard archive
+        st, hdrs, sg_all_body = _raw_http(f"{self.daemon.base_url}{token_path}/squidguard/list.tar.gz")
+        self.assertEqual(st, 200, f"Unfiltered squidguard failed: {sg_all_body!r}")
+        self.assertEqual(hdrs["content-type"], "application/gzip")
+        sg_all_etag = hdrs["etag"]
+        with tarfile.open(fileobj=io.BytesIO(sg_all_body), mode="r:gz") as tf:
+            names = sorted(m.name for m in tf.getmembers())
+            self.assertEqual(names, ["singlefeed/domains", "ut1.cat-ads/domains", "ut1.cat-game/domains"])
+            for name in names:
+                for forbidden in ("usage", "readme", "license", "categories", ".pdf", ".doc"):
+                    self.assertNotIn(forbidden, name.lower())
+            game_member = tf.extractfile("ut1.cat-game/domains")
+            ads_member = tf.extractfile("ut1.cat-ads/domains")
+            single_member = tf.extractfile("singlefeed/domains")
+            assert game_member is not None and ads_member is not None and single_member is not None
+            self.assertEqual(
+                sorted(game_member.read().decode("utf-8").splitlines()),
+                ["alpha.example.test", "game2.example.test"],
+            )
+            self.assertEqual(ads_member.read().decode("utf-8").splitlines(), ["beta.example.org"])
+            self.assertEqual(single_member.read().decode("utf-8").splitlines(), ["single.example.net"])
+
+        # Case-insensitive ?category=UT1.cat-game on squid/list.acl + ETag delta
+        st, hdrs_all, body_all = _raw_http(f"{self.daemon.base_url}{token_path}/squid/list.acl")
+        self.assertEqual(st, 200)
+        squid_all_etag = hdrs_all["etag"]
+        all_lines = set(body_all.decode("utf-8").splitlines())
+        self.assertEqual(
+            all_lines,
+            {"alpha.example.test", "game2.example.test", "beta.example.org", "single.example.net"},
+        )
+
+        st, hdrs_cat, body_cat = _raw_http(
+            f"{self.daemon.base_url}{token_path}/squid/list.acl?category=UT1.cat-game"
+        )
+        self.assertEqual(st, 200, f"Filtered squid failed: {body_cat!r}")
+        self.assertNotEqual(hdrs_cat["etag"], squid_all_etag)
+        self.assertEqual(
+            set(body_cat.decode("utf-8").splitlines()),
+            {"alpha.example.test", "game2.example.test"},
+        )
+
+        # Case-insensitive ?category=UT1.cat-game on squiddot/list.acl
+        st, _, body_dot = _raw_http(
+            f"{self.daemon.base_url}{token_path}/squiddot/list.acl?category=UT1.cat-game"
+        )
+        self.assertEqual(st, 200, f"Filtered squiddot failed: {body_dot!r}")
+        dot_lines = set(body_dot.decode("utf-8").splitlines())
+        self.assertEqual(dot_lines, {".alpha.example.test", ".game2.example.test"})
+
+        # Case-insensitive ?category=UT1.cat-game on squidguard/list.tar.gz + ETag delta
+        st, hdrs_sg_cat, sg_cat_body = _raw_http(
+            f"{self.daemon.base_url}{token_path}/squidguard/list.tar.gz?category=UT1.cat-game"
+        )
+        self.assertEqual(st, 200, f"Filtered squidguard failed: {sg_cat_body!r}")
+        self.assertNotEqual(hdrs_sg_cat["etag"], sg_all_etag)
+        with tarfile.open(fileobj=io.BytesIO(sg_cat_body), mode="r:gz") as tf:
+            self.assertEqual([m.name for m in tf.getmembers()], ["ut1.cat-game/domains"])
+
+        # Comma-separated ?category=ut1.cat-game,ut1.cat-ads
+        st, _, body_multi = _raw_http(
+            f"{self.daemon.base_url}{token_path}/squid/list.acl?category=ut1.cat-game,ut1.cat-ads"
+        )
+        self.assertEqual(st, 200, f"Comma-separated squid failed: {body_multi!r}")
+        self.assertEqual(
+            set(body_multi.decode("utf-8").splitlines()),
+            {"alpha.example.test", "game2.example.test", "beta.example.org"},
+        )
+
+        st, _, sg_multi_body = _raw_http(
+            f"{self.daemon.base_url}{token_path}/squidguard/list.tar.gz?category=ut1.cat-game,ut1.cat-ads"
+        )
+        self.assertEqual(st, 200, f"Comma-separated squidguard failed: {sg_multi_body!r}")
+        with tarfile.open(fileobj=io.BytesIO(sg_multi_body), mode="r:gz") as tf:
+            self.assertEqual(sorted(m.name for m in tf.getmembers()), ["ut1.cat-ads/domains", "ut1.cat-game/domains"])
+
+        # Error cases
+        for url_suffix in (
+            "/onlydomains/list.txt?category=ut1.cat-game",
+            "/onlydomains/exceptions.txt?category=ut1.cat-game",
+            "/squid/list.acl?category=",
+            "/squidguard/list.tar.gz?category=",
+        ):
+            st, _, _ = _raw_http(f"{self.daemon.base_url}{token_path}{url_suffix}")
+            self.assertEqual(st, 400, f"Expected 400 for {url_suffix}, got {st}")
+
+        for url_suffix in (
+            "/squid/list.acl?category=ut1.nonexistent",
+            "/squiddot/list.acl?category=ut1.nonexistent",
+            "/squidguard/list.tar.gz?category=ut1.nonexistent",
+        ):
+            st, _, _ = _raw_http(f"{self.daemon.base_url}{token_path}{url_suffix}")
+            self.assertEqual(st, 404, f"Expected 404 for {url_suffix}, got {st}")

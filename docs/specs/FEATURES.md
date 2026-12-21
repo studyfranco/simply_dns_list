@@ -86,13 +86,13 @@ Observable functional requirements (`REQ-001`..`REQ-024`) with Gherkin scenarios
 
 ### REQ-013 — OPNsense `squid` & `squiddot` ACL Formats
 - **Given** an active export endpoint requested as `squid` or `squiddot`
-- **When** a client fetches `/feed/v1/{token}/squid/list.acl` (or `.domains`) or `/feed/v1/{token}/squiddot/list.acl`
-- **Then** `squid` emits bare domains (or leading-dot with `?leading_dot=true`), `squiddot` always prefixes `.domain` and rejects `?leading_dot=false` with `400 Bad Request`, non-ACL extensions (`.txt`, `.pdf`, `.doc`, `.docx`) return `404`, and responses include `Content-Disposition: inline; filename="<safe-slug>.acl"`.
+- **When** a client fetches `/feed/v1/{token}/squid/list.acl` (or `.domains`) or `/feed/v1/{token}/squiddot/list.acl`, optionally with `?category=<name>` (or comma-separated list, e.g. `?category=UT1.cat-game` or `?category=ut1.cat-game,ut1.cat-ads`)
+- **Then** `squid` emits bare domains (or leading-dot with `?leading_dot=true`), `squiddot` always prefixes `.domain` and rejects `?leading_dot=false` with `400 Bad Request`, `?category=` filters case-insensitively to the matching category key(s) (returning `404 Not Found` if none match, and `400 Bad Request` on non-Squid formats or `exceptions.txt`), non-ACL extensions (`.txt`, `.pdf`, `.doc`, `.docx`) return `404`, and responses include `Content-Disposition: inline; filename="<safe-slug>.acl"`.
 
 ### REQ-014 — `squidguard` Category Archive
-- **Given** an active export endpoint linked to active banlist sources
-- **When** a client fetches `/feed/v1/{token}/squidguard/list.tar.gz`
-- **Then** the response returns `application/gzip` and `Content-Disposition: attachment; filename="<safe-slug>.tar.gz"` containing a POSIX USTAR `.tar.gz` archive with `<banlist-slug>/domains` per linked active banlist source (disambiguated on collision, fallback `blocklist/domains`) and zero `usage`, `README`, `LICENSE`, or `CATEGORIES` files.
+- **Given** an active export endpoint linked to active banlist sources (including multi-category TAR archives such as UT1)
+- **When** a client fetches `/feed/v1/{token}/squidguard/list.tar.gz` (optionally with `?category=<name>`)
+- **Then** the response returns `application/gzip` and `Content-Disposition: attachment; filename="<safe-slug>.tar.gz"` containing a POSIX USTAR `.tar.gz` archive with `<banlist-slug>/domains` for single-file/single-category sources and `<banlist-slug>.<category-slug>/domains` (lowercase ASCII, e.g. `ut1.cat-game/domains`) for multi-category TAR archives (disambiguated on collision, fallback `blocklist/domains`), filtered case-insensitively when `?category=` is provided (`404 Not Found` if none match), and zero `usage`, `README`, `LICENSE`, or `CATEGORIES` files.
 
 ### REQ-015 — Squid Normalization, Subdomain Compression & Atomic `EXPORT_DIR`
 - **Given** domains compiled for `squid`, `squiddot`, or `squidguard` and optional `EXPORT_DIR` configuration

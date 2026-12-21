@@ -1,6 +1,6 @@
 //! Unified `AUTO` and explicit-mode DNS blocklist parser dispatcher.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::str::FromStr;
 
 use serde::{Deserialize, Serialize};
@@ -171,6 +171,8 @@ pub struct ParseResult {
     /// Optional diagnostic counts for individual outcomes.
     pub skip_breakdown: Option<SkipBreakdown>,
     pub(crate) rpz_rules: RpzRules,
+    /// Per-category domain sets extracted from multi-category TAR archives (`>= 2` distinct non-empty categories).
+    pub categories: BTreeMap<String, BTreeSet<String>>,
     /// Dominant or explicit format identifier (`"ADBLOCK"`, `"HOSTS"`, `"CSV"`, etc.).
     pub detected_format: String,
 }
@@ -204,6 +206,7 @@ impl ParseResult {
             detected_format: detected_format.to_owned(),
             skip_breakdown: None,
             rpz_rules,
+            categories: BTreeMap::new(),
         }
     }
 
@@ -257,14 +260,16 @@ pub fn parse_analyzed_stream(
     parser_config_json: Option<&str>,
 ) -> Result<ParseResult, ParseError> {
     use crate::decompress::decode_text_lossy;
+    use crate::stream_analyzer::ArchiveKind;
 
     let parse = |member: &[u8]| parse_feed(&decode_text_lossy(member), mode, parser_config_json);
-    let mut members = selected_members(analyzed, parser_config_json)?;
+    let is_tar = analyzed.kind == ArchiveKind::Tar;
+    let mut members = selected_member_entries(analyzed, parser_config_json)?;
     let Some(first) = members.next() else {
         return parse(&[]);
     };
     let Some(second) = members.next() else {
-        return parse(first);
+        return parse(first.1);
     };
 
     let mut exact = BTreeSet::new();
@@ -274,13 +279,19 @@ pub fn parse_analyzed_stream(
     let mut detected = None;
     let mut rpz = RpzRules::default();
     let mut generic = BTreeSet::new();
-    for member in [first, second].into_iter().chain(members) {
+    let mut categories: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    for (tar_path, member) in [first, second].into_iter().chain(members) {
         let res = parse(member)?;
         if res.total_count() > 0 {
             detected.get_or_insert_with(|| res.detected_format.clone());
         }
         let before = exact.len() + wildcard.len();
         let count = res.exact_count + res.wildcard_count;
+        if is_tar && let Some(cat_slug) = tar_path.and_then(category_slug_from_tar_path) {
+            let bucket = categories.entry(cat_slug).or_default();
+            bucket.extend(res.exact_domains.iter().cloned());
+            bucket.extend(res.wildcard_domains.iter().cloned());
+        }
         if res.detected_format == "RPZ" {
             rpz.exact.extend(res.rpz_rules.exact);
             rpz.wildcard.extend(res.rpz_rules.wildcard);
@@ -298,6 +309,11 @@ pub fn parse_analyzed_stream(
         }
     }
 
+    categories.retain(|_, set| !set.is_empty());
+    if categories.len() < 2 {
+        categories.clear();
+    }
+
     rpz.exact.retain(|domain| !generic.contains(domain));
     rpz.wildcard.retain(|domain| !generic.contains(domain));
     exact.retain(|domain| !wildcard.contains(domain) || rpz.exact.contains(domain));
@@ -310,14 +326,25 @@ pub fn parse_analyzed_stream(
         skip_breakdown: Some(breakdown),
         detected_format: detected.unwrap_or_else(|| mode.as_str().to_owned()),
         rpz_rules: rpz,
+        categories,
     };
     Ok(result)
 }
 
-fn selected_members<'a>(
+fn category_slug_from_tar_path(path: &str) -> Option<String> {
+    let parent_dir = path
+        .trim_matches('/')
+        .rsplit_once('/')
+        .and_then(|(parent, _)| parent.rsplit('/').next())
+        .map(str::trim)
+        .filter(|dir| !dir.is_empty())?;
+    Some(crate::formats::safe_slug(parent_dir))
+}
+
+fn selected_member_entries<'a>(
     analyzed: &'a crate::stream_analyzer::AnalyzedStream,
     config: Option<&str>,
-) -> Result<impl Iterator<Item = &'a Vec<u8>>, ParseError> {
+) -> Result<impl Iterator<Item = (Option<&'a str>, &'a Vec<u8>)>, ParseError> {
     use crate::stream_analyzer::ArchiveKind;
     let config = config.and_then(|raw| serde_json::from_str::<serde_json::Value>(raw).ok());
     let selector = |key| {
@@ -356,7 +383,8 @@ fn selected_members<'a>(
         .members
         .iter()
         .enumerate()
-        .filter_map(move |(idx, member)| matches(idx).then_some(member)))
+        .filter(move |(idx, _)| matches(*idx))
+        .map(|(idx, member)| (analyzed.tar_paths.get(idx).map(String::as_str), member)))
 }
 
 #[cfg(test)]
@@ -438,6 +466,47 @@ mod tests {
 
         let explicit_cd = parse_feed(controld_payload, ParserMode::ControlD, None)?;
         assert_eq!(explicit_cd, auto_cd);
+        Ok(())
+    }
+
+    #[test]
+    fn multi_category_tar_extracts_normalized_parent_slugs() -> Result<(), ParseError> {
+        use crate::stream_analyzer::{AnalyzedStream, ArchiveKind};
+
+        let analyzed = AnalyzedStream {
+            kind: ArchiveKind::Tar,
+            tar_paths: vec![
+                "dest/Game/domains".to_owned(),
+                "dest/ADS/domains".to_owned(),
+            ],
+            members: vec![
+                b"play.example.com\nsub.play.example.com\n".to_vec(),
+                b"track.example.org\n".to_vec(),
+            ],
+        };
+
+        let parsed = parse_analyzed_stream(&analyzed, ParserMode::Auto, None)?;
+        assert_eq!(parsed.categories.len(), 2);
+        assert_eq!(
+            parsed.categories.get("game"),
+            Some(&BTreeSet::from([
+                "play.example.com".to_owned(),
+                "sub.play.example.com".to_owned(),
+            ]))
+        );
+        assert_eq!(
+            parsed.categories.get("ads"),
+            Some(&BTreeSet::from(["track.example.org".to_owned()]))
+        );
+
+        // Single-category TAR leaves categories empty for backwards compatibility.
+        let single = AnalyzedStream {
+            kind: ArchiveKind::Tar,
+            tar_paths: vec!["onlycat/domains".to_owned(), "onlycat/feed.txt".to_owned()],
+            members: vec![b"a.example.com\n".to_vec(), b"b.example.org\n".to_vec()],
+        };
+        let single_parsed = parse_analyzed_stream(&single, ParserMode::Auto, None)?;
+        assert!(single_parsed.categories.is_empty());
         Ok(())
     }
 }

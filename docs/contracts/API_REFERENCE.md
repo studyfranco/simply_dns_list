@@ -141,9 +141,11 @@ Supported output formats (`OutputFormat`):
 - `unbound` -> `text/plain; charset=utf-8` (`.txt`)
 - `controld` (aliases `control-d`, `control_d`) -> `application/json; charset=utf-8` (`.json`)
 
-- `squid` (aliases `opnsense-squid`, `squid-acl`, `squidacl`) -> `text/plain; charset=utf-8` (`.acl`, `.domains`). Emits bare domains. Use `?leading_dot=true` to prefix domains with a dot.
-- `squiddot` (aliases `squid-dot`, `squid_dot`, `dstdomain`, `squid-dstdomain`, `squid_dstdomain`) -> `text/plain; charset=utf-8` (`.acl`, `.domains`). Always prefixes domains with a dot. `?leading_dot=false` returns `400 Bad Request`.
-- `squidguard` (aliases `squid-guard`, `squid_guard`, `ut1`) -> `application/gzip` (`.tar.gz`). Contains only `<banlist-slug>/domains` files for the linked active `ListSource` records (disambiguated on collision), with `blocklist/domains` as the fallback.
+- `squid` (aliases `opnsense-squid`, `squid-acl`, `squidacl`) -> `text/plain; charset=utf-8` (`.acl`, `.domains`). Emits bare domains. Use `?leading_dot=true` to prefix domains with a dot. Supports `?category=<name>` (comma-separated, case-insensitive, e.g. `?category=UT1.cat-game` or `?category=ut1.cat-game,ut1.cat-ads`).
+- `squiddot` (aliases `squid-dot`, `squid_dot`, `dstdomain`, `squid-dstdomain`, `squid_dstdomain`) -> `text/plain; charset=utf-8` (`.acl`, `.domains`). Always prefixes domains with a dot. `?leading_dot=false` returns `400 Bad Request`. Supports `?category=<name>` (comma-separated, case-insensitive).
+- `squidguard` (aliases `squid-guard`, `squid_guard`, `ut1`) -> `application/gzip` (`.tar.gz`). Contains only `<banlist-slug>/domains` files for single-file/single-category `ListSource` records and `<banlist-slug>.<category-slug>/domains` (lowercase ASCII, e.g. `ut1.cat-game/domains`) for multi-category TAR archives (disambiguated on collision), with `blocklist/domains` as the fallback. Supports `?category=<name>` (comma-separated, case-insensitive) to filter archive members.
+
+`?category=` applies only to `squid`, `squiddot`, and `squidguard` (`400 Bad Request` on other formats or `exceptions.txt`, `400 Bad Request` on empty/malformed values, `404 Not Found` when no category on the endpoint matches).
 
 A mismatched extension returns `404 Not Found` after endpoint activity, IP ACL, and owner
 grants are checked. The advertised default path uses `list.acl` for Squid ACLs,

@@ -11,7 +11,7 @@ use sea_orm::{ColumnTrait, DatabaseConnection, EntityTrait, QueryFilter, QuerySe
 use tokio::sync::{Mutex, RwLock};
 use uuid::Uuid;
 
-use crate::decompress::decode_snapshot_gzip;
+use crate::decompress::{decode_snapshot_gzip, decode_snapshot_gzip_with_categories};
 use crate::domain::{RpzRules, init_public_suffixes, is_exportable_domain, strict_ancestors};
 use crate::entities::{
     exclusion_entry, exclusion_group, exclusion_source, export_endpoint_exclusion,
@@ -24,8 +24,9 @@ use crate::entities::{
 };
 use crate::error::AppError;
 use crate::formats::{
-    ExclusionRule, FeedVariant, OutputFormat, RenderMetadata, RenderedFeed, render_exceptions,
-    render_feed_variant, render_rpz, render_squidguard, render_standalone, safe_slug,
+    ExclusionRule, FeedVariant, OutputFormat, RenderMetadata, RenderedFeed, render_acl_filtered,
+    render_exceptions, render_feed_variant, render_rpz, render_squidguard,
+    render_squidguard_filtered, render_standalone, safe_slug,
 };
 
 /// Decompressed Last-Known-Good domain vectors held in RAM for a single source.
@@ -36,6 +37,8 @@ pub struct SourceDomainSnapshot {
     /// Sorted canonical wildcard domains.
     pub wildcard: Arc<Vec<String>>,
     pub(crate) rpz_rules: Arc<RpzRules>,
+    /// Optional per-category domain lists from multi-category TAR archives (`>= 2` categories).
+    pub(crate) categories: Arc<BTreeMap<String, Arc<Vec<String>>>>,
 }
 
 /// Decompressed remote allowlist domains held in RAM for an exclusion group or source.
@@ -298,6 +301,90 @@ impl RenderJob {
             self.last_modified,
         )
     }
+
+    fn render_filtered_squid(
+        &self,
+        format: OutputFormat,
+        variant: FeedVariant,
+        selected_categories: &[String],
+    ) -> Result<RenderedFeed, AppError> {
+        let wanted: HashSet<&str> = selected_categories.iter().map(String::as_str).collect();
+        let matched: BTreeMap<String, &Vec<Arc<Vec<String>>>> = self
+            .categories
+            .iter()
+            .filter(|(key, _)| wanted.contains(key.to_ascii_lowercase().as_str()))
+            .map(|(k, v)| (k.clone(), v))
+            .collect();
+        if matched.is_empty() {
+            return Err(AppError::NotFound);
+        }
+        let matched_keys: Vec<String> = matched.keys().cloned().collect();
+        let meta = RenderMetadata {
+            endpoint_id: self.endpoint_id,
+            endpoint_name: &self.name,
+            include_header_comments: self.include_header_comments,
+            serial: self.serial,
+            generated_iso: &self.generated_iso,
+        };
+        let surviving: HashSet<_> = self.plain_domains.iter().map(String::as_str).collect();
+        let rendered = match (format, variant) {
+            (OutputFormat::SquidGuard, FeedVariant::List { .. }) => {
+                let categories = matched.into_iter().map(|(slug, snapshots)| {
+                    let domains = snapshots
+                        .iter()
+                        .flat_map(|domains| domains.iter().map(String::as_str))
+                        .filter(|domain| surviving.contains(domain));
+                    (slug, domains)
+                });
+                render_squidguard_filtered(
+                    categories.collect(),
+                    &self.allow_exceptions,
+                    &matched_keys,
+                    &meta,
+                    self.last_modified,
+                )
+            }
+            (OutputFormat::Squid | OutputFormat::SquidDot, FeedVariant::List { leading_dot }) => {
+                let domains = matched.into_values().flat_map(|snapshots| {
+                    snapshots
+                        .iter()
+                        .flat_map(|domains| domains.iter().map(String::as_str))
+                        .filter(|domain| surviving.contains(domain))
+                });
+                render_acl_filtered(
+                    domains,
+                    &self.allow_exceptions,
+                    format,
+                    leading_dot || format == OutputFormat::SquidDot,
+                    &matched_keys,
+                    &meta,
+                    self.last_modified,
+                )
+            }
+            _ => {
+                return Err(AppError::InvalidInput(
+                    "category query parameter applies only to squid, squiddot, and squidguard"
+                        .to_owned(),
+                ));
+            }
+        };
+        rendered.map_err(export_error)
+    }
+}
+
+const MAX_FILTERED_CACHE_ENTRIES: usize = 64;
+type FilteredCacheKey = (OutputFormat, FeedVariant, Vec<String>);
+
+fn match_category_keys(
+    categories: &BTreeMap<String, Vec<Arc<Vec<String>>>>,
+    selected_categories: &[String],
+) -> Vec<String> {
+    let wanted: HashSet<&str> = selected_categories.iter().map(String::as_str).collect();
+    categories
+        .keys()
+        .filter(|key| wanted.contains(key.to_ascii_lowercase().as_str()))
+        .cloned()
+        .collect()
 }
 
 struct CachedEndpoint {
@@ -306,6 +393,7 @@ struct CachedEndpoint {
     rpz: Arc<CompiledRpz>,
     slug: String,
     categories: BTreeMap<String, Vec<Arc<Vec<String>>>>,
+    rendered_filtered: HashMap<FilteredCacheKey, Arc<RenderedFeed>>,
     group_ids: Vec<Uuid>,
     active_exclusion_group_ids: Vec<Uuid>,
 }
@@ -516,27 +604,33 @@ impl DnsCache {
         let source_snaps = SourceSnapshot::find().all(db).await?;
         let mut source_blobs = HashMap::with_capacity(source_snaps.len());
         for snap in source_snaps {
-            let (exact, wildcard, rpz_rules) = decode_snapshot_gzip(
-                &snap.snapshot_gzip,
-                max_decompressed_bytes,
-                Some(&snap.content_sha256),
-            )
-            .map_err(|err| {
-                tracing::error!(source_id = %snap.source_id, %err, "Invalid stored source snapshot");
-                AppError::Internal
-            })?;
+            let (exact, wildcard, rpz_rules, raw_categories) =
+                decode_snapshot_gzip_with_categories(
+                    &snap.snapshot_gzip,
+                    max_decompressed_bytes,
+                    Some(&snap.content_sha256),
+                )
+                .map_err(|err| {
+                    tracing::error!(source_id = %snap.source_id, %err, "Invalid stored source snapshot");
+                    AppError::Internal
+                })?;
             if !snapshot_count_matches(exact.len(), snap.exact_count)
                 || !snapshot_count_matches(wildcard.len(), snap.wildcard_count)
             {
                 tracing::error!(source_id = %snap.source_id, "Stored source snapshot counts do not match");
                 return Err(AppError::Internal);
             }
+            let categories = raw_categories
+                .into_iter()
+                .map(|(k, v)| (k, Arc::new(v)))
+                .collect();
             source_blobs.insert(
                 snap.source_id,
                 SourceDomainSnapshot {
                     exact: Arc::new(exact),
                     wildcard: Arc::new(wildcard),
                     rpz_rules: Arc::new(rpz_rules),
+                    categories: Arc::new(categories),
                 },
             );
         }
@@ -876,6 +970,74 @@ impl DnsCache {
             .map(|rendered| (rendered.feed, rendered.slug)))
     }
 
+    pub(crate) async fn get_feed_download_filtered(
+        &self,
+        endpoint_id: Uuid,
+        format: OutputFormat,
+        variant: FeedVariant,
+        selected_categories: &[String],
+    ) -> Result<Option<(Arc<RenderedFeed>, String)>, AppError> {
+        if !matches!(
+            (format, variant),
+            (
+                OutputFormat::SquidGuard | OutputFormat::Squid | OutputFormat::SquidDot,
+                FeedVariant::List { .. }
+            )
+        ) {
+            return Err(AppError::InvalidInput(
+                "category query parameter applies only to squid, squiddot, and squidguard"
+                    .to_owned(),
+            ));
+        }
+        let (job, slug, matched_keys, cache_key) = {
+            let guard = self.inner.read().await;
+            let Some(ep) = guard.compiled_endpoints.get(&endpoint_id) else {
+                return Ok(None);
+            };
+            let matched_keys = match_category_keys(&ep.categories, selected_categories);
+            if matched_keys.is_empty() {
+                return Err(AppError::NotFound);
+            }
+            let cache_key = (format, variant, matched_keys.clone());
+            if let Some(cached) = ep.rendered_filtered.get(&cache_key) {
+                return Ok(Some((Arc::clone(cached), ep.slug.clone())));
+            }
+            (
+                ep.make_render_job(),
+                ep.slug.clone(),
+                matched_keys,
+                cache_key,
+            )
+        };
+        let revision = job.revision;
+        let rendered = tokio::task::spawn_blocking(move || {
+            job.render_filtered_squid(format, variant, &matched_keys)
+        })
+        .await
+        .map_err(|err| {
+            tracing::error!(%err, endpoint_id = %endpoint_id, "Filtered squid render task failed");
+            AppError::Internal
+        })??;
+        let built = Arc::new(rendered);
+        let mut guard = self.inner.write().await;
+        let Some(ep) = guard.compiled_endpoints.get_mut(&endpoint_id) else {
+            return Ok(None);
+        };
+        if ep.compiled.revision == revision {
+            if ep.rendered_filtered.len() >= MAX_FILTERED_CACHE_ENTRIES
+                && !ep.rendered_filtered.contains_key(&cache_key)
+            {
+                ep.rendered_filtered.clear();
+            }
+            let entry = ep
+                .rendered_filtered
+                .entry(cache_key)
+                .or_insert_with(|| Arc::clone(&built));
+            return Ok(Some((Arc::clone(entry), ep.slug.clone())));
+        }
+        Ok(Some((built, slug)))
+    }
+
     pub(crate) async fn get_rendered_endpoint_for_links(
         &self,
         endpoint_id: Uuid,
@@ -1015,6 +1177,37 @@ fn unique_slugs<'a>(names: impl Iterator<Item = (Uuid, &'a str)>) -> HashMap<Uui
         }
     }
     slugs
+}
+
+fn truncate_at_char_boundary(value: &str, max_bytes: usize) -> &str {
+    if max_bytes >= value.len() {
+        return value;
+    }
+    let mut end = max_bytes;
+    while end > 0 && !value.is_char_boundary(end) {
+        end -= 1;
+    }
+    &value[..end]
+}
+
+/// Joins `<source-slug>` and `<category-slug>` with `.` while keeping `<key>/domains` within the
+/// 100-byte POSIX USTAR header name limit.
+fn compose_category_key(src_slug: &str, cat_slug: &str) -> String {
+    const MAX_KEY_LEN: usize = 100 - "/domains".len();
+    let src = src_slug.to_ascii_lowercase();
+    let cat = cat_slug.to_ascii_lowercase();
+    let combined = format!("{src}.{cat}");
+    if combined.len() <= MAX_KEY_LEN {
+        return combined;
+    }
+    let hash = &crate::crypto::sha256_hex(combined.as_bytes())[..8];
+    let budget = MAX_KEY_LEN - 1 - hash.len();
+    let src_budget = src.len().min(budget / 2);
+    let cat_budget = budget.saturating_sub(src_budget).saturating_sub(1);
+    // `safe_slug` produces ASCII-only slugs; truncate on char boundaries defensively to prevent panics.
+    let src_part = truncate_at_char_boundary(&src, src_budget).trim_end_matches('-');
+    let cat_part = truncate_at_char_boundary(&cat, cat_budget).trim_end_matches('-');
+    format!("{src_part}.{cat_part}-{hash}")
 }
 
 struct CompileInputs {
@@ -1295,10 +1488,17 @@ fn build_compiled_endpoint(
             .get(sid)
             .cloned()
             .unwrap_or_else(|| "blocklist".to_owned());
-        let category = categories.entry(src_slug).or_default();
         if let Some(snap) = ctx.source_blobs.get(sid) {
-            category.push(Arc::clone(&snap.exact));
-            category.push(Arc::clone(&snap.wildcard));
+            if snap.categories.is_empty() {
+                let category = categories.entry(src_slug).or_default();
+                category.push(Arc::clone(&snap.exact));
+                category.push(Arc::clone(&snap.wildcard));
+            } else {
+                for (cat_slug, domains) in snap.categories.iter() {
+                    let key = compose_category_key(&src_slug, cat_slug);
+                    categories.entry(key).or_default().push(Arc::clone(domains));
+                }
+            }
             candidate_exact.extend(snap.exact.iter().map(String::as_str));
             candidate_wildcard.extend(snap.wildcard.iter().map(String::as_str));
             rpz_exact.extend(snap.rpz_rules.exact.iter().map(String::as_str));
@@ -1315,6 +1515,8 @@ fn build_compiled_endpoint(
                     .filter(|domain| !snap.rpz_rules.wildcard.contains(*domain))
                     .map(String::as_str),
             );
+        } else {
+            categories.entry(src_slug).or_default();
         }
     }
 
@@ -1357,6 +1559,7 @@ fn build_compiled_endpoint(
         rpz,
         slug,
         categories,
+        rendered_filtered: HashMap::new(),
         group_ids,
         active_exclusion_group_ids: ctx.ep_excl_map.get(&ep.id).cloned().unwrap_or_default(),
     }
@@ -1853,6 +2056,106 @@ mod tests {
         cache.retry_dirty_recompile(&db).await?;
         assert!(!cache.dirty_recompile.load(Ordering::Acquire));
         assert_eq!(cache.unique_cached_domains_count().await, 1);
+        Ok(())
+    }
+
+    #[test]
+    fn compose_category_key_respects_ustar_limit_and_preserves_dot_separator() {
+        assert_eq!(compose_category_key("ut1", "cat-game"), "ut1.cat-game");
+        let long_src = "a".repeat(64);
+        let long_cat_a = format!("{}a", "b".repeat(60));
+        let long_cat_b = format!("{}b", "b".repeat(60));
+        let key_a = compose_category_key(&long_src, &long_cat_a);
+        let key_b = compose_category_key(&long_src, &long_cat_b);
+        assert!(format!("{key_a}/domains").len() <= 100);
+        assert!(format!("{key_b}/domains").len() <= 100);
+        assert!(key_a.contains('.'));
+        assert_ne!(key_a, key_b);
+    }
+
+    #[tokio::test]
+    async fn filtered_squid_cache_reuses_entries_and_bounds_capacity()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let ep_id = Uuid::new_v4();
+        let mut categories = BTreeMap::new();
+        for i in 0..=MAX_FILTERED_CACHE_ENTRIES {
+            categories.insert(
+                format!("cat-{i}"),
+                vec![Arc::new(vec![format!("d{i}.example.com")])],
+            );
+        }
+        let plain = Arc::new(
+            (0..=MAX_FILTERED_CACHE_ENTRIES)
+                .map(|i| format!("d{i}.example.com"))
+                .collect::<Vec<_>>(),
+        );
+        let compiled = CompiledEndpoint {
+            endpoint_id: ep_id,
+            name: "test".to_owned(),
+            dedupe_subdomains_on_plain: false,
+            include_header_comments: false,
+            plain_domains: Arc::clone(&plain),
+            recursive_domains: plain,
+            allow_exceptions: Vec::new(),
+            excluded_count: 0,
+            omitted_count: 0,
+            serial: 1,
+            generated_iso: "2026-01-01T00:00:00Z".to_owned(),
+            revision: 1,
+            last_modified: time::macros::datetime!(2026-01-01 00:00:00 UTC),
+            rendered: HashMap::new(),
+        };
+        let cache = DnsCache::new();
+        cache.inner.write().await.compiled_endpoints.insert(
+            ep_id,
+            CachedEndpoint {
+                compiled,
+                allow_exceptions_arc: Arc::new(Vec::new()),
+                rpz: Arc::new(CompiledRpz::default()),
+                slug: "test".to_owned(),
+                categories,
+                rendered_filtered: HashMap::new(),
+                group_ids: Vec::new(),
+                active_exclusion_group_ids: Vec::new(),
+            },
+        );
+
+        let (first, _) = cache
+            .get_feed_download_filtered(
+                ep_id,
+                OutputFormat::Squid,
+                FeedVariant::List { leading_dot: false },
+                &["cat-0".to_owned()],
+            )
+            .await?
+            .ok_or("missing endpoint")?;
+        let (second, _) = cache
+            .get_feed_download_filtered(
+                ep_id,
+                OutputFormat::Squid,
+                FeedVariant::List { leading_dot: false },
+                &["cat-0".to_owned()],
+            )
+            .await?
+            .ok_or("missing endpoint")?;
+        assert!(Arc::ptr_eq(&first, &second));
+
+        for i in 1..=MAX_FILTERED_CACHE_ENTRIES {
+            let _ = cache
+                .get_feed_download_filtered(
+                    ep_id,
+                    OutputFormat::Squid,
+                    FeedVariant::List { leading_dot: false },
+                    &[format!("cat-{i}")],
+                )
+                .await?;
+        }
+        let guard = cache.inner.read().await;
+        let len = guard
+            .compiled_endpoints
+            .get(&ep_id)
+            .map_or(0, |ep| ep.rendered_filtered.len());
+        assert!(len <= MAX_FILTERED_CACHE_ENTRIES);
         Ok(())
     }
 }

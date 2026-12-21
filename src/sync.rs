@@ -19,8 +19,8 @@ use uuid::Uuid;
 use crate::cache::SourceDomainSnapshot;
 use crate::crypto::sha256_hex;
 use crate::decompress::{
-    DecompressError, canonical_snapshot, decode_snapshot_gzip, decompress_snapshot_gzip,
-    gzip_canonical,
+    DecompressError, canonical_snapshot_with_categories, decode_snapshot_gzip,
+    decompress_snapshot_gzip, gzip_canonical,
 };
 use crate::entities::{
     exclusion_entry, exclusion_group, exclusion_snapshot, exclusion_source,
@@ -1142,10 +1142,11 @@ impl SourceFetchStage {
         last_modified: Option<String>,
         max_bytes: u64,
     ) -> Result<Self, String> {
-        let canonical = canonical_snapshot(
+        let canonical = canonical_snapshot_with_categories(
             &parsed.exact_domains,
             &parsed.wildcard_domains,
             &parsed.rpz_rules,
+            &parsed.categories,
             max_bytes,
         )
         .map_err(|err| err.to_string())?;
@@ -1327,6 +1328,13 @@ fn filter_protected_suffixes(state: &AppState, mut parsed: ParseResult) -> Parse
     parsed.wildcard_domains.retain(valid);
     parsed.rpz_rules.exact.retain(valid);
     parsed.rpz_rules.wildcard.retain(valid);
+    for domains in parsed.categories.values_mut() {
+        domains.retain(valid);
+    }
+    parsed.categories.retain(|_, domains| !domains.is_empty());
+    if parsed.categories.len() < 2 {
+        parsed.categories.clear();
+    }
     parsed.exact_count = parsed.exact_domains.len();
     parsed.wildcard_count = parsed.wildcard_domains.len();
     let dropped = previous - parsed.total_count();
@@ -1442,10 +1450,17 @@ async fn persist_valid_source_snapshot(
     txn.commit().await?;
 
     if changed {
+        let categories = args
+            .parsed
+            .categories
+            .into_iter()
+            .map(|(cat, set)| (cat, Arc::new(set.into_iter().collect())))
+            .collect();
         let snapshot = SourceDomainSnapshot {
             exact: Arc::new(args.parsed.exact_domains.into_iter().collect()),
             wildcard: Arc::new(args.parsed.wildcard_domains.into_iter().collect()),
             rpz_rules: Arc::new(args.parsed.rpz_rules),
+            categories: Arc::new(categories),
         };
         state
             .dns_cache
@@ -1858,7 +1873,8 @@ async fn fetch_and_parse_exclusion_source(
         }) => {
             let parsed = parse_analyzed_stream(&analyzed, mode, src.parser_config_json.as_deref())
                 .map_err(|err| err.to_string())?;
-            let parsed = filter_protected_suffixes(state, parsed);
+            let mut parsed = filter_protected_suffixes(state, parsed);
+            parsed.categories.clear();
             let count = parsed.exact_domains.union(&parsed.wildcard_domains).count();
             options.check_min_domains(count)?;
             if let Some(error) = remote_empty_payload_error(count, options.allow_empty) {
@@ -2467,7 +2483,8 @@ async fn fetch_remote_exclusion(
         }) => {
             let parsed = parse_analyzed_stream(&analyzed, ParserMode::Auto, None)
                 .map_err(|err| err.to_string())?;
-            let parsed = filter_protected_suffixes(state, parsed);
+            let mut parsed = filter_protected_suffixes(state, parsed);
+            parsed.categories.clear();
             let count = parsed.exact_domains.union(&parsed.wildcard_domains).count();
             if let Some(error) = remote_empty_payload_error(count, group.allow_empty) {
                 return Err(error);

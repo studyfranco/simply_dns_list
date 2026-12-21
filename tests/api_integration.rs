@@ -1629,3 +1629,301 @@ async fn verify_gzip_ram_and_squidguard_no_double_gzip(
         ["matrix-src/domains"]
     );
 }
+
+fn build_test_tar_gz(entries: &[(&str, &[u8])]) -> Vec<u8> {
+    use flate2::{Compression, write::GzEncoder};
+    use std::io::Write;
+
+    let mut enc = GzEncoder::new(Vec::new(), Compression::default());
+    for (path, data) in entries {
+        let mut header = [0u8; 512];
+        header[..path.len()].copy_from_slice(path.as_bytes());
+        header[100..108].copy_from_slice(b"0000644\0");
+        header[108..116].copy_from_slice(b"0000000\0");
+        header[116..124].copy_from_slice(b"0000000\0");
+        header[124..136].copy_from_slice(format!("{:011o}\0", data.len()).as_bytes());
+        header[136..148].copy_from_slice(b"00000000000\0");
+        header[148..156].fill(b' ');
+        header[156] = b'0';
+        header[257..265].copy_from_slice(b"ustar\x0000");
+        let checksum: u32 = header.iter().map(|&b| u32::from(b)).sum();
+        header[148..156].copy_from_slice(format!("{checksum:06o}\0 ").as_bytes());
+        enc.write_all(&header).expect("tar header");
+        enc.write_all(data).expect("tar body");
+        let pad = (512 - data.len() % 512) % 512;
+        enc.write_all(&[0u8; 512][..pad]).expect("tar pad");
+    }
+    enc.write_all(&[0u8; 1024]).expect("tar trailer");
+    enc.finish().expect("gzip finish")
+}
+
+#[tokio::test]
+async fn ut1_multi_category_tar_and_squid_category_query_filter() {
+    let tar_bytes = build_test_tar_gz(&[
+        (
+            "dest/cat-game/domains",
+            b"play.example.com\nsub.play.example.com\nsafe.example.net\n",
+        ),
+        ("dest/cat-ads/domains", b"ads.example.org\n"),
+        ("dest/README", b"ignore me\n"),
+        ("dest/cat-game/usage", b"ignore me too\n"),
+    ]);
+
+    let upstream_app = axum::Router::new().route(
+        "/ut1.tar.gz",
+        axum::routing::get({
+            let bytes = tar_bytes.clone();
+            move || {
+                let payload = bytes.clone();
+                async move {
+                    (
+                        [(axum::http::header::CONTENT_TYPE, "application/gzip")],
+                        payload,
+                    )
+                }
+            }
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind");
+    let upstream_port = listener.local_addr().expect("addr").port();
+    let upstream_handle = tokio::spawn(async move {
+        let _ = axum::serve(listener, upstream_app).await;
+    });
+
+    let harness = TestHarness::new("sqlite::memory:", 100).await;
+    let token = seed_ut1_category_endpoint(&harness, upstream_port).await;
+    assert_squid_category_responses(&harness, &token).await;
+    upstream_handle.abort();
+}
+
+async fn seed_ut1_category_endpoint(harness: &TestHarness, upstream_port: u16) -> String {
+    let (st, grp) = harness
+        .signed_call(
+            MASTER_KEY,
+            MASTER_SECRET,
+            Method::POST,
+            "/api/groups",
+            Some(json!({"name": "ut1-group"})),
+        )
+        .await;
+    assert_eq!(st, StatusCode::CREATED);
+    let gid = grp["id"].as_str().expect("gid").to_owned();
+
+    // Multi-category TAR source named UT1.
+    let (st, src) = harness
+        .signed_call(
+            MASTER_KEY,
+            MASTER_SECRET,
+            Method::POST,
+            &format!("/api/groups/{gid}/sources"),
+            Some(json!({
+                "name": "UT1",
+                "source_kind": "REMOTE_URL",
+                "source_url": format!("http://127.0.0.1:{upstream_port}/ut1.tar.gz"),
+                "parser_mode": "AUTO"
+            })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::CREATED);
+    let src_id = src["id"].as_str().expect("src_id").to_owned();
+
+    let (st, sync) = harness
+        .signed_call(
+            MASTER_KEY,
+            MASTER_SECRET,
+            Method::POST,
+            &format!("/api/sources/{src_id}/refresh"),
+            None,
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "sync failed: {sync}");
+    assert_eq!(sync["status"], "SUCCESS");
+
+    // Single-file manual source stays <source-slug>/domains.
+    let (st, _) = harness
+        .signed_call(
+            MASTER_KEY,
+            MASTER_SECRET,
+            Method::POST,
+            &format!("/api/groups/{gid}/sources"),
+            Some(json!({
+                "name": "SingleFeed",
+                "source_kind": "MANUAL",
+                "manual_content": "solo.example.com\n"
+            })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::CREATED);
+
+    // Exclusion removing safe.example.net from filtered outputs as well.
+    let (st, excl) = harness
+        .signed_call(
+            MASTER_KEY,
+            MASTER_SECRET,
+            Method::POST,
+            "/api/exclusions",
+            Some(json!({"name": "cat-allow", "is_global": true})),
+        )
+        .await;
+    assert_eq!(st, StatusCode::CREATED);
+    let excl_id = excl["id"].as_str().expect("excl_id").to_owned();
+    let (st, _) = harness
+        .signed_call(
+            MASTER_KEY,
+            MASTER_SECRET,
+            Method::POST,
+            &format!("/api/exclusions/{excl_id}/entries"),
+            Some(json!({"domains": ["safe.example.net"], "match_subdomains": true})),
+        )
+        .await;
+    assert_eq!(st, StatusCode::CREATED);
+
+    let (st, ep) = harness
+        .signed_call(
+            MASTER_KEY,
+            MASTER_SECRET,
+            Method::POST,
+            "/api/endpoints",
+            Some(json!({
+                "name": "ut1-ep",
+                "default_format": "squidguard",
+                "group_ids": [gid]
+            })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::CREATED);
+    ep["token_secret"].as_str().expect("token").to_owned()
+}
+
+async fn assert_squid_category_responses(harness: &TestHarness, token: &str) {
+    let ip = Ipv4Addr::LOCALHOST;
+
+    // 1. Unfiltered squidguard contains ut1.cat-ads/domains, ut1.cat-game/domains, and singlefeed/domains.
+    let (st, sg_hdrs, sg_bytes) = send_feed_with_headers(
+        harness,
+        &format!("/feed/v1/{token}/squidguard/list.tar.gz"),
+        ip,
+        &[],
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let mut analyzer = simply_dns_list::stream_analyzer::StreamAnalyzer::new(65_536);
+    analyzer.feed_chunk(&sg_bytes).expect("sg bytes");
+    let parsed_sg = analyzer.finish().expect("sg finish");
+    assert_eq!(
+        parsed_sg.tar_paths(),
+        [
+            "singlefeed/domains",
+            "ut1.cat-ads/domains",
+            "ut1.cat-game/domains"
+        ]
+    );
+    assert!(parsed_sg.tar_paths().iter().all(|p| {
+        !p.to_ascii_lowercase().contains("readme") && !p.to_ascii_lowercase().contains("usage")
+    }));
+    let unfiltered_sg_etag = sg_hdrs["etag"].to_str().expect("etag").to_owned();
+
+    // 2. Filtered squidguard (?category=UT1.cat-game case-insensitive) contains only ut1.cat-game/domains.
+    let (st, tar_game_hdrs, tar_game_bytes) = send_feed_with_headers(
+        harness,
+        &format!("/feed/v1/{token}/squidguard/list.tar.gz?category=UT1.cat-game"),
+        ip,
+        &[],
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(tar_game_hdrs["x-dns-domains-count"], "1");
+    assert_ne!(
+        tar_game_hdrs["etag"].to_str().expect("etag"),
+        unfiltered_sg_etag
+    );
+    let mut game_analyzer = simply_dns_list::stream_analyzer::StreamAnalyzer::new(65_536);
+    game_analyzer.feed_chunk(&tar_game_bytes).expect("sg game");
+    assert_eq!(
+        game_analyzer.finish().expect("finish").tar_paths(),
+        ["ut1.cat-game/domains"]
+    );
+
+    // 3. Unfiltered vs filtered squid (exclusions + subdomain compression applied).
+    let (st, acl_all_hdrs, acl_all_bytes) = send_feed_with_headers(
+        harness,
+        &format!("/feed/v1/{token}/squid/list.acl"),
+        ip,
+        &[],
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let acl_all_etag = acl_all_hdrs["etag"].to_str().expect("etag").to_owned();
+    let acl_all = String::from_utf8(acl_all_bytes).expect("utf8");
+    assert!(acl_all.contains("solo.example.com\n"));
+
+    let (st, acl_game_hdrs, acl_game_bytes) = send_feed_with_headers(
+        harness,
+        &format!("/feed/v1/{token}/squid/list.acl?category=UT1.cat-game"),
+        ip,
+        &[],
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(acl_game_hdrs["x-dns-domains-count"], "1");
+    assert_ne!(acl_game_hdrs["etag"].to_str().expect("etag"), acl_all_etag);
+    // sub.play.example.com compressed under play.example.com; safe.example.net excluded.
+    assert_eq!(
+        String::from_utf8(acl_game_bytes).expect("utf8"),
+        "play.example.com\n"
+    );
+
+    // 4. Comma-separated categories on squid.
+    let (st, acl_multi_hdrs, acl_multi_bytes) = send_feed_with_headers(
+        harness,
+        &format!("/feed/v1/{token}/squid/list.acl?category=ut1.cat-game,ut1.cat-ads"),
+        ip,
+        &[],
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(acl_multi_hdrs["x-dns-domains-count"], "2");
+    assert_eq!(
+        String::from_utf8(acl_multi_bytes).expect("utf8"),
+        "play.example.com\nads.example.org\n"
+    );
+
+    // 5. squiddot with ?category=UT1.cat-game prefixes leading dot.
+    let (st, dot_hdrs, dot_bytes) = send_feed_with_headers(
+        harness,
+        &format!("/feed/v1/{token}/squiddot/list.acl?category=UT1.cat-game"),
+        ip,
+        &[],
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(dot_hdrs["x-dns-domains-count"], "1");
+    assert_eq!(
+        String::from_utf8(dot_bytes).expect("utf8"),
+        ".play.example.com\n"
+    );
+
+    assert_squid_category_errors(harness, token, ip).await;
+}
+
+async fn assert_squid_category_errors(harness: &TestHarness, token: &str, ip: Ipv4Addr) {
+    for uri in [
+        format!("/feed/v1/{token}/onlydomains/list.txt?category=ut1.cat-game"),
+        format!("/feed/v1/{token}/onlydomains/exceptions.txt?category=ut1.cat-game"),
+        format!("/feed/v1/{token}/squid/list.acl?category="),
+        format!("/feed/v1/{token}/squid/list.acl?category=,"),
+    ] {
+        let (st, _, _) = send_feed_with_headers(harness, &uri, ip, &[]).await;
+        assert_eq!(st, StatusCode::BAD_REQUEST, "expected 400 for {uri}");
+    }
+    let (st, _, _) = send_feed_with_headers(
+        harness,
+        &format!("/feed/v1/{token}/squid/list.acl?category=ut1.nonexistent"),
+        ip,
+        &[],
+    )
+    .await;
+    assert_eq!(st, StatusCode::NOT_FOUND);
+}

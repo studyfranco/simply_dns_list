@@ -14,7 +14,9 @@ use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
 mod squid;
-pub(crate) use squid::{render_squidguard, safe_slug};
+pub(crate) use squid::{
+    render_acl_filtered, render_squidguard, render_squidguard_filtered, safe_slug,
+};
 
 /// Canonical output formats supported by `simply_dns_list`.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -303,6 +305,16 @@ pub(crate) fn compress_gzip_bytes(bytes: &[u8]) -> io::Result<Bytes> {
 }
 
 fn feed_etag(endpoint_id: Uuid, format: OutputFormat, variant: FeedVariant, body: &[u8]) -> String {
+    feed_etag_with_categories(endpoint_id, format, variant, None, body)
+}
+
+fn feed_etag_with_categories(
+    endpoint_id: Uuid,
+    format: OutputFormat,
+    variant: FeedVariant,
+    categories: Option<&[String]>,
+    body: &[u8],
+) -> String {
     let mut digest = Sha256::new();
     digest.update(endpoint_id.as_bytes());
     digest.update(format.as_str().as_bytes());
@@ -315,6 +327,13 @@ fn feed_etag(endpoint_id: Uuid, format: OutputFormat, variant: FeedVariant, body
         }
         FeedVariant::Standalone => digest.update([2]),
         FeedVariant::Exceptions => digest.update([3]),
+    }
+    if let Some(cats) = categories {
+        digest.update([4]);
+        for cat in cats {
+            digest.update(cat.as_bytes());
+            digest.update([0]);
+        }
     }
     digest.update(body);
     format!("\"{}\"", hex::encode(digest.finalize()))

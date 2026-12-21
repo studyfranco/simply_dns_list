@@ -6,7 +6,7 @@ use flate2::{Compression, write::GzEncoder};
 
 use super::{
     ExclusionRule, FeedVariant, OutputFormat, RenderMetadata, RenderedFeed, compress_gzip_bytes,
-    feed_etag,
+    feed_etag_with_categories,
 };
 use crate::domain::strict_ancestors;
 
@@ -105,7 +105,47 @@ pub(super) fn render_acl(
     meta: &RenderMetadata<'_>,
     last_modified: time::OffsetDateTime,
 ) -> io::Result<RenderedFeed> {
-    let domains = squid_domains(domains.iter().map(String::as_str), exclusions);
+    render_acl_with_categories(
+        domains.iter().map(String::as_str),
+        exclusions,
+        format,
+        leading_dot,
+        None,
+        meta,
+        last_modified,
+    )
+}
+
+pub(crate) fn render_acl_filtered<'a>(
+    domains: impl IntoIterator<Item = &'a str>,
+    exclusions: &[ExclusionRule],
+    format: OutputFormat,
+    leading_dot: bool,
+    selected_categories: &[String],
+    meta: &RenderMetadata<'_>,
+    last_modified: time::OffsetDateTime,
+) -> io::Result<RenderedFeed> {
+    render_acl_with_categories(
+        domains,
+        exclusions,
+        format,
+        leading_dot,
+        Some(selected_categories),
+        meta,
+        last_modified,
+    )
+}
+
+fn render_acl_with_categories<'a>(
+    domains: impl IntoIterator<Item = &'a str>,
+    exclusions: &[ExclusionRule],
+    format: OutputFormat,
+    leading_dot: bool,
+    selected_categories: Option<&[String]>,
+    meta: &RenderMetadata<'_>,
+    last_modified: time::OffsetDateTime,
+) -> io::Result<RenderedFeed> {
+    let domains = squid_domains(domains, exclusions);
     let mut body = String::new();
     for domain in &domains {
         if leading_dot {
@@ -118,7 +158,13 @@ pub(super) fn render_acl(
     let variant = FeedVariant::List { leading_dot };
     Ok(RenderedFeed {
         format,
-        etag: feed_etag(meta.endpoint_id, format, variant, body.as_bytes()),
+        etag: feed_etag_with_categories(
+            meta.endpoint_id,
+            format,
+            variant,
+            selected_categories,
+            body.as_bytes(),
+        ),
         body: axum::body::Bytes::from(body),
         archive: None,
         gzip_body,
@@ -130,6 +176,32 @@ pub(super) fn render_acl(
 pub(crate) fn render_squidguard<'a>(
     categories: BTreeMap<String, impl IntoIterator<Item = &'a str>>,
     exclusions: &[ExclusionRule],
+    meta: &RenderMetadata<'_>,
+    last_modified: time::OffsetDateTime,
+) -> io::Result<RenderedFeed> {
+    render_squidguard_with_filter(categories, exclusions, None, meta, last_modified)
+}
+
+pub(crate) fn render_squidguard_filtered<'a>(
+    categories: BTreeMap<String, impl IntoIterator<Item = &'a str>>,
+    exclusions: &[ExclusionRule],
+    selected_categories: &[String],
+    meta: &RenderMetadata<'_>,
+    last_modified: time::OffsetDateTime,
+) -> io::Result<RenderedFeed> {
+    render_squidguard_with_filter(
+        categories,
+        exclusions,
+        Some(selected_categories),
+        meta,
+        last_modified,
+    )
+}
+
+fn render_squidguard_with_filter<'a>(
+    categories: BTreeMap<String, impl IntoIterator<Item = &'a str>>,
+    exclusions: &[ExclusionRule],
+    selected_categories: Option<&[String]>,
     meta: &RenderMetadata<'_>,
     last_modified: time::OffsetDateTime,
 ) -> io::Result<RenderedFeed> {
@@ -159,7 +231,13 @@ pub(crate) fn render_squidguard<'a>(
     let variant = FeedVariant::List { leading_dot: false };
     Ok(RenderedFeed {
         format,
-        etag: feed_etag(meta.endpoint_id, format, variant, &archive),
+        etag: feed_etag_with_categories(
+            meta.endpoint_id,
+            format,
+            variant,
+            selected_categories,
+            &archive,
+        ),
         body: axum::body::Bytes::from(body),
         archive: Some(archive.into()),
         gzip_body: None,

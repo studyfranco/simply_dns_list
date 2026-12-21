@@ -33,6 +33,9 @@ pub struct FeedQuery {
     pub mode: Option<String>,
     /// Whether a Squid ACL should prefix each domain with a dot.
     pub leading_dot: Option<bool>,
+    /// Optional comma-separated category filter for `squid`, `squiddot`, and `squidguard`.
+    #[serde(default)]
+    pub category: Option<String>,
 }
 
 /// Handles GET requests for the default list, companion `exceptions.txt`, or a format-tagged filename.
@@ -114,12 +117,48 @@ fn resolve_requested_format(
     OutputFormat::from_str(format_str)
 }
 
+const MAX_CATEGORY_FILTERS: usize = 64;
+const MAX_CATEGORY_LEN: usize = 92; // Matches USTAR key limit (100 - "/domains".len()).
+
+fn parse_category_filter(raw: &str) -> Result<Vec<String>, AppError> {
+    let mut selected = std::collections::BTreeSet::new();
+    let mut count = 0usize;
+    for part in raw.split(',') {
+        count += 1;
+        if count > MAX_CATEGORY_FILTERS {
+            return Err(AppError::InvalidInput(format!(
+                "category query parameter supports at most {MAX_CATEGORY_FILTERS} entries"
+            )));
+        }
+        let trimmed = part.trim();
+        if trimmed.is_empty()
+            || trimmed.len() > MAX_CATEGORY_LEN
+            || trimmed.contains("..")
+            || !trimmed
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.'))
+        {
+            return Err(AppError::InvalidInput(
+                "category query parameter must contain non-empty comma-separated category names"
+                    .to_owned(),
+            ));
+        }
+        selected.insert(trimmed.to_ascii_lowercase());
+    }
+    if selected.is_empty() {
+        return Err(AppError::InvalidInput(
+            "category query parameter must not be empty".to_owned(),
+        ));
+    }
+    Ok(selected.into_iter().collect())
+}
+
 fn resolve_target_and_variant(
     route_tag: Option<&str>,
     leaf: &str,
     default_format: &str,
     query: Result<StrictQuery<FeedQuery>, AppError>,
-) -> Result<(OutputFormat, FeedVariant), AppError> {
+) -> Result<(OutputFormat, FeedVariant, Option<Vec<String>>), AppError> {
     let (stem, extension) = split_leaf(leaf).ok_or(AppError::NotFound)?;
     let (is_exceptions, path_tag) = if let Some(tag) = route_tag {
         match stem {
@@ -155,7 +194,12 @@ fn resolve_target_and_variant(
                 "leading_dot applies to squid and squiddot".to_owned(),
             ));
         }
-        return Ok((format, FeedVariant::Exceptions));
+        if query.category.is_some() {
+            return Err(AppError::InvalidInput(
+                "category query parameter is not supported on exceptions.txt".to_owned(),
+            ));
+        }
+        return Ok((format, FeedVariant::Exceptions, None));
     }
 
     require_format_extension(path_tag, extension)?;
@@ -180,6 +224,18 @@ fn resolve_target_and_variant(
         }
     };
 
+    let selected_categories = if let Some(raw_category) = query.category.as_deref() {
+        if !format.is_squid_family() {
+            return Err(AppError::InvalidInput(
+                "category query parameter applies only to squid, squiddot, and squidguard"
+                    .to_owned(),
+            ));
+        }
+        Some(parse_category_filter(raw_category)?)
+    } else {
+        None
+    };
+
     let variant = match query.mode.as_deref().map(str::trim) {
         None | Some("list") => FeedVariant::List { leading_dot },
         Some("standalone") => {
@@ -197,7 +253,7 @@ fn resolve_target_and_variant(
             )));
         }
     };
-    Ok((format, variant))
+    Ok((format, variant, selected_categories))
 }
 
 async fn serve_feed_inner(
@@ -246,7 +302,8 @@ async fn serve_feed_inner(
     }
 
     verify_endpoint_owner_permissions(state, &ep).await?;
-    let (format, variant) = resolve_target_and_variant(route_tag, leaf, &ep.default_format, query)?;
+    let (format, variant, selected_categories) =
+        resolve_target_and_variant(route_tag, leaf, &ep.default_format, query)?;
     admission.authorize();
 
     if let Err(remaining) = state
@@ -258,7 +315,22 @@ async fn serve_feed_inner(
 
     state.dns_cache.retry_dirty_recompile(&state.db).await?;
 
-    let (rendered, slug) = if let Some(download) = state
+    let (rendered, slug) = if let Some(cats) = selected_categories.as_deref() {
+        if let Some(download) = state
+            .dns_cache
+            .get_feed_download_filtered(ep.id, format, variant, cats)
+            .await?
+        {
+            download
+        } else {
+            state.dns_cache.recompile_all_from_db(&state.db).await?;
+            state
+                .dns_cache
+                .get_feed_download_filtered(ep.id, format, variant, cats)
+                .await?
+                .ok_or(AppError::NotFound)?
+        }
+    } else if let Some(download) = state
         .dns_cache
         .get_feed_download(ep.id, format, variant)
         .await?
@@ -694,5 +766,44 @@ mod tests {
         assert!(check(Some("*;q=0, gzip;q=0.5"))?);
         assert!(!check(Some("br, zstd"))?);
         Ok(())
+    }
+
+    #[test]
+    fn parse_category_filter_enforces_bounds_and_whitelist() {
+        assert_eq!(
+            parse_category_filter("UT1.Cat-Ads, game, ut1.cat-ads").ok(),
+            Some(vec!["game".to_owned(), "ut1.cat-ads".to_owned()])
+        );
+        // Too many categories (> 64), including duplicates.
+        let too_many = vec!["ads"; MAX_CATEGORY_FILTERS + 1].join(",");
+        assert!(matches!(
+            parse_category_filter(&too_many),
+            Err(AppError::InvalidInput(_))
+        ));
+        // Segment too long (> 92 bytes).
+        let too_long = "a".repeat(MAX_CATEGORY_LEN + 1);
+        assert!(matches!(
+            parse_category_filter(&too_long),
+            Err(AppError::InvalidInput(_))
+        ));
+        // Exactly at max length is allowed.
+        let max_len = "a".repeat(MAX_CATEGORY_LEN);
+        assert!(parse_category_filter(&max_len).is_ok());
+        // Invalid characters, empty segments, path traversal.
+        for bad in [
+            "",
+            "ads,",
+            "ads..game",
+            "ads/game",
+            "ads_game",
+            "ads@game",
+            "ads game",
+            "café",
+        ] {
+            assert!(
+                matches!(parse_category_filter(bad), Err(AppError::InvalidInput(_))),
+                "expected InvalidInput for {bad:?}"
+            );
+        }
     }
 }
