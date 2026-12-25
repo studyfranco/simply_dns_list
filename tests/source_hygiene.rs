@@ -2292,6 +2292,10 @@ fn protocol_or_parser_boundary(path: &Path, line: &str, value: &str) -> bool {
         "static/favicon.svg" | "docs/assets/architecture.svg" => {
             value.split('.').eq(["www", "w3", "org"]) && line.contains("xmlns=")
         }
+        "Dockerfile" => {
+            value.split('.').eq(["ghcr", "io"])
+                && line == "FROM ghcr.io/studyfranco/docker-baseimages-debian:testing-minimal"
+        }
         ".github/workflows/docker-publish.yml" => {
             (value.split('.').eq(["ghcr", "io"])
                 && line.trim().strip_prefix("REGISTRY: ") == Some(value))
@@ -2340,6 +2344,10 @@ fn protocol_or_parser_boundary(path: &Path, line: &str, value: &str) -> bool {
         ".forgejo/workflows/update-readme-each-month.yml" | "scripts/verify_convergence.sh" => {
             matches!(value, "user.email" | "user.name") && line.contains("git config ")
                 || matches!(value, "step-1.sh" | "step-2.sh") && line.contains("$fixture/")
+                || (file == "scripts/verify_convergence.sh"
+                    && value.split('.').eq(["ghcr", "io"])
+                    && line.trim()
+                        == "grep -Fxq 'FROM ghcr.io/studyfranco/docker-baseimages-debian:testing-minimal' Dockerfile &&")
         }
         ".forgejo/scripts/fetch_github_ci.py" => {
             dotted_call(line, value)

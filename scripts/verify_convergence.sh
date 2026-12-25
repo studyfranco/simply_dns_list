@@ -80,7 +80,7 @@ locked_release_policy() {
         grep -Fxq '*' .dockerignore &&
         ! grep -Eq '^!(data|secrets|target|\.git)(/|$)' .dockerignore &&
         grep -Fxq 'FROM rust:slim AS builder' Dockerfile &&
-        grep -Fxq 'FROM docker-baseimages-debian:testing-minimal' Dockerfile &&
+        grep -Fxq 'FROM ghcr.io/studyfranco/docker-baseimages-debian:testing-minimal' Dockerfile &&
         ! grep -Eq '^FROM .*@sha256:' Dockerfile &&
         [ "$(grep -c '^FROM ' Dockerfile)" -eq 2 ]
 }

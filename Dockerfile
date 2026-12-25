@@ -11,7 +11,7 @@ RUN apt-get update \
     && rm -rf /var/lib/apt/lists/*
 RUN cargo build --release
 
-FROM docker-baseimages-debian:testing-minimal
+FROM ghcr.io/studyfranco/docker-baseimages-debian:testing-minimal
 
 RUN apt-get update \
     && apt-get install -y --no-install-recommends ca-certificates publicsuffix libsqlite3-0 curl \
