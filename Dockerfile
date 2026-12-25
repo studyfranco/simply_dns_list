@@ -1,5 +1,4 @@
-# Update both architecture index digests in a reviewed PR after running the gates.
-FROM rust:1.98.1-slim-trixie@sha256:4cd829461bd5c4d511c32e269da9cb8929223b666519d8004e35fc8d1d771ab7 AS builder
+FROM rust:slim AS builder
 
 WORKDIR /app
 COPY Cargo.toml ./
@@ -12,17 +11,16 @@ RUN apt-get update \
     && rm -rf /var/lib/apt/lists/*
 RUN cargo build --release
 
-FROM debian:trixie-slim@sha256:8aa5a7bf5a1955bddbe7d74fcdd0b91ab30e74362a8b73af672b0481b35b44a0
+FROM docker-baseimages-debian:testing-minimal
 
 RUN apt-get update \
     && apt-get install -y --no-install-recommends ca-certificates publicsuffix libsqlite3-0 curl \
     && rm -rf /var/lib/apt/lists/* \
-    && install -d -o 10001 -g 10001 -m 0700 /app/data
+    && install -d -m 0700 /app/data
 
 WORKDIR /app
 COPY --from=builder /app/target/release/simply_dns_list /usr/local/bin/simply_dns_list
 COPY static /app/static
-USER 10001:10001
 EXPOSE 3005
 
 ENV DATABASE_URL=sqlite://data/simply_dns_list.db?mode=rwc \

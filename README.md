@@ -8,6 +8,8 @@ resolver cookbooks.
 A high-assurance DNS blocklist aggregator, exclusion engine, and multi-format tokenized feed
 exporter written in Rust (`Axum` + `SeaORM` + `tokio`), listening on port `3005` by default.
 
+![simply_dns_list architecture and ext/isolate network flow](docs/assets/architecture.svg)
+
 ## Contents
 
 - [Features](#features)
@@ -78,9 +80,10 @@ omit both values.
 ### Docker Compose
 
 Compose attaches only to `ext`, the shared Docker network for Internet access, and publishes no host port.
-The image runs as UID and GID `10001`. Prepare the bind-mounted `data/` directory and the
-required encryption key file with permissions that let this identity write data and read
-the key. Preserve any existing database before changing ownership.
+The container image is rootless-compatible (no hardcoded `USER` in `Dockerfile`) and runs via the `user:`
+setting in `docker-compose.yml` (`${SIMPLY_UID:-10001}:${SIMPLY_GID:-10001}` by default). Prepare the
+bind-mounted `data/` directory and the required encryption key file with permissions that let this
+identity write data and read the key. Preserve any existing database before changing ownership.
 
 ```sh
 docker network inspect ext >/dev/null 2>&1 || docker network create ext
@@ -241,14 +244,14 @@ remove application tables in these databases.
 Set `CHROMIUM_NO_SANDBOX=1` for the local-fixture browser test when the runner lacks
 Chromium sandbox support.
 
-Release images build from the manifest using `cargo build --release`.
+Release images build from `rust:slim` onto `docker-baseimages-debian:testing-minimal` (no base-image
+`@sha256:` digests, no hardcoded `USER`) using `cargo build --release`.
 The build context includes the manifest, source, assets and vendored patch (no `Cargo.lock`).
-Refresh the two pinned multi-architecture base digests in a reviewed change and run the
-shared gates and image builds before publishing.
+Run the shared gates and image builds before publishing.
 
 ## License
 
 Licensed under the [GNU General Public License v3.0](LICENSE).
 
 ## Last Update
-2026-12-15
+2026-12-25

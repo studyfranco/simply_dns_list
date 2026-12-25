@@ -2,6 +2,7 @@ services:
   simply-dns-list:
     build: .
     container_name: simply_dns_list
+    user: "${SIMPLY_UID:-10001}:${SIMPLY_GID:-10001}"
     environment:
       - DATABASE_URL=sqlite://data/simply_dns_list.db?mode=rwc
       - RUST_LOG=info

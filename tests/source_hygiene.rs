@@ -2289,7 +2289,7 @@ fn protocol_or_parser_boundary(path: &Path, line: &str, value: &str) -> bool {
     }
     match file {
         // SVG namespace and container registry are protocol/tooling identifiers.
-        "static/favicon.svg" => {
+        "static/favicon.svg" | "docs/assets/architecture.svg" => {
             value.split('.').eq(["www", "w3", "org"]) && line.contains("xmlns=")
         }
         ".github/workflows/docker-publish.yml" => {
