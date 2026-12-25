@@ -2359,6 +2359,17 @@ fn protocol_or_parser_boundary(path: &Path, line: &str, value: &str) -> bool {
             matches!(value, "user.email" | "user.name") && line.contains("git config ")
                 || matches!(value, "step-1.sh" | "step-2.sh") && line.contains("$fixture/")
         }
+        ".forgejo/scripts/fetch_github_ci.py" => {
+            dotted_call(line, value)
+                || (value == "api.github.com" && line.contains("GITHUB_CI_API_URL"))
+        }
+        ".forgejo/workflows/github-ci-feedback.yml" => {
+            (value == "github.event.repository.name"
+                && line.contains("${{")
+                && line.contains("github.event.repository.name"))
+                || (value == "api.github.com"
+                    && line.contains("--api-base https://api.github.com"))
+        }
         "src/decompress.rs" => value == "inner.zip" && line.contains("inner_zip.into_inner()"),
         "src/parsers/csv_parser.rs" => value == "a.sh" && line.contains("example"),
         "tests/source_hygiene.rs" if matches!(value, "example.rs" | "other.rs") => true,
@@ -2516,6 +2527,9 @@ fn fixture_credential(path: &Path, name: &str, value: &str) -> bool {
         return name == "MYSQL_RANDOM_ROOT_PASSWORD" && value == "yes";
     }
     if file == ".github/workflows/docker-publish.yml" && name == "id-token" && value == "write" {
+        return true;
+    }
+    if file == ".forgejo/scripts/fetch_github_ci.py" && name == "token" && value == "str" {
         return true;
     }
     if file == "tests/rbac_and_api_tests.rs"
