@@ -45,6 +45,20 @@ pub struct KeyPermissionView {
     pub created_at: time::PrimitiveDateTime,
 }
 
+impl KeyPermissionView {
+    fn from_model(perm: &api_key_permission::Model, list_group_name: String) -> Self {
+        Self {
+            id: perm.id,
+            api_key_id: perm.api_key_id,
+            list_group_id: perm.list_group_id,
+            list_group_name,
+            can_manage_sources: perm.can_manage_sources,
+            can_export: perm.can_export,
+            created_at: perm.created_at,
+        }
+    }
+}
+
 /// Public API key representation (never includes `key_hash` or `signing_secret_encrypted`).
 #[derive(Clone, Debug, Serialize)]
 pub struct KeyResponse {
@@ -113,7 +127,7 @@ pub async fn list_api_keys(
         .order_by_desc(api_key::Column::CreatedAt)
         .all(&state.db)
         .await?;
-    let all_perms = load_all_permission_views(&state.db).await?;
+    let all_perms = load_permission_views(&state.db, None).await?;
     let endpoint_counts = ExportEndpoint::find()
         .select_only()
         .column(export_endpoint::Column::OwnerKeyId)
@@ -638,7 +652,7 @@ pub async fn list_key_permissions(
         .one(&state.db)
         .await?
         .ok_or(AppError::NotFound)?;
-    let perms = load_key_permission_views(&state.db, id).await?;
+    let perms = load_permission_views(&state.db, Some(id)).await?;
     Ok(Json(perms))
 }
 
@@ -722,19 +736,7 @@ pub async fn grant_key_permission(
     )
     .await?;
 
-    commit_key_response(
-        txn,
-        Json(KeyPermissionView {
-            id: saved.id,
-            api_key_id: saved.api_key_id,
-            list_group_id: saved.list_group_id,
-            list_group_name: group.name,
-            can_manage_sources: saved.can_manage_sources,
-            can_export: saved.can_export,
-            created_at: saved.created_at,
-        }),
-    )
-    .await
+    commit_key_response(txn, Json(KeyPermissionView::from_model(&saved, group.name))).await
 }
 
 /// `DELETE /api/keys/{id}/permissions/{perm_id}` — revokes a permission row (Master-only).
@@ -804,7 +806,7 @@ async fn build_single_key_view(
     db: &impl ConnectionTrait,
     model: api_key::Model,
 ) -> Result<KeyResponse, AppError> {
-    let permissions = load_key_permission_views(db, model.id).await?;
+    let permissions = load_permission_views(db, Some(model.id)).await?;
     let owned_endpoint_count = usize::try_from(
         ExportEndpoint::find()
             .filter(export_endpoint::Column::OwnerKeyId.eq(model.id))
@@ -827,50 +829,17 @@ async fn build_single_key_view(
     })
 }
 
-async fn load_key_permission_views(
+async fn load_permission_views(
     db: &impl ConnectionTrait,
-    key_id: Uuid,
+    key_id: Option<Uuid>,
 ) -> Result<Vec<KeyPermissionView>, AppError> {
-    let rows = ApiKeyPermission::find()
-        .filter(api_key_permission::Column::ApiKeyId.eq(key_id))
-        .find_also_related(ListGroup)
-        .all(db)
-        .await?;
+    let mut query = ApiKeyPermission::find();
+    if let Some(id) = key_id {
+        query = query.filter(api_key_permission::Column::ApiKeyId.eq(id));
+    }
+    let rows = query.find_also_related(ListGroup).all(db).await?;
     Ok(rows
         .into_iter()
-        .filter_map(|(perm, group)| {
-            group.map(|g| KeyPermissionView {
-                id: perm.id,
-                api_key_id: perm.api_key_id,
-                list_group_id: perm.list_group_id,
-                list_group_name: g.name,
-                can_manage_sources: perm.can_manage_sources,
-                can_export: perm.can_export,
-                created_at: perm.created_at,
-            })
-        })
-        .collect())
-}
-
-async fn load_all_permission_views(
-    db: &sea_orm::DatabaseConnection,
-) -> Result<Vec<KeyPermissionView>, AppError> {
-    let rows = ApiKeyPermission::find()
-        .find_also_related(ListGroup)
-        .all(db)
-        .await?;
-    Ok(rows
-        .into_iter()
-        .filter_map(|(perm, group)| {
-            group.map(|g| KeyPermissionView {
-                id: perm.id,
-                api_key_id: perm.api_key_id,
-                list_group_id: perm.list_group_id,
-                list_group_name: g.name,
-                can_manage_sources: perm.can_manage_sources,
-                can_export: perm.can_export,
-                created_at: perm.created_at,
-            })
-        })
+        .filter_map(|(perm, group)| group.map(|g| KeyPermissionView::from_model(&perm, g.name)))
         .collect())
 }

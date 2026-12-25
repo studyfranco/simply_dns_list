@@ -390,6 +390,25 @@ pub(crate) fn render_feed_variant(
     }
 }
 
+pub(crate) fn finish_text_feed(
+    format: OutputFormat,
+    body: String,
+    etag: String,
+    last_modified: time::OffsetDateTime,
+    domain_count: usize,
+) -> io::Result<RenderedFeed> {
+    let gzip_body = Some(compress_gzip_bytes(body.as_bytes())?);
+    Ok(RenderedFeed {
+        format,
+        body: Bytes::from(body),
+        archive: None,
+        gzip_body,
+        etag,
+        last_modified,
+        domain_count,
+    })
+}
+
 pub(crate) fn render_standalone(
     plain_domains: &[String],
     allow_exceptions: &[ExclusionRule],
@@ -462,16 +481,7 @@ pub(crate) fn render_standalone(
         FeedVariant::Standalone,
         body.as_bytes(),
     );
-    let gzip_body = Some(compress_gzip_bytes(body.as_bytes())?);
-    Ok(RenderedFeed {
-        format,
-        body: Bytes::from(body),
-        archive: None,
-        gzip_body,
-        etag,
-        last_modified,
-        domain_count,
-    })
+    finish_text_feed(format, body, etag, last_modified, domain_count)
 }
 
 pub(crate) fn render_exceptions(
@@ -499,16 +509,7 @@ pub(crate) fn render_exceptions(
         FeedVariant::Exceptions,
         body.as_bytes(),
     );
-    let gzip_body = Some(compress_gzip_bytes(body.as_bytes())?);
-    Ok(RenderedFeed {
-        format,
-        body: Bytes::from(body),
-        archive: None,
-        gzip_body,
-        etag,
-        last_modified,
-        domain_count,
-    })
+    finish_text_feed(format, body, etag, last_modified, domain_count)
 }
 
 fn render_text(
@@ -597,16 +598,7 @@ fn render_text(
         FeedVariant::List { leading_dot: false },
         body.as_bytes(),
     );
-    let gzip_body = Some(compress_gzip_bytes(body.as_bytes())?);
-    Ok(RenderedFeed {
-        format,
-        body: Bytes::from(body),
-        archive: None,
-        gzip_body,
-        etag,
-        last_modified,
-        domain_count,
-    })
+    finish_text_feed(format, body, etag, last_modified, domain_count)
 }
 
 pub(crate) fn render_rpz(
@@ -648,16 +640,7 @@ pub(crate) fn render_rpz(
         FeedVariant::List { leading_dot: false },
         body.as_bytes(),
     );
-    let gzip_body = Some(compress_gzip_bytes(body.as_bytes())?);
-    Ok(RenderedFeed {
-        format,
-        body: Bytes::from(body),
-        archive: None,
-        gzip_body,
-        etag,
-        last_modified,
-        domain_count,
-    })
+    finish_text_feed(format, body, etag, last_modified, domain_count)
 }
 
 fn write_exceptions(out: &mut String, format: OutputFormat, exceptions: &[ExclusionRule]) {

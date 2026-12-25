@@ -5,7 +5,7 @@ use std::net::IpAddr;
 use flate2::{Compression, write::GzEncoder};
 
 use super::{
-    ExclusionRule, FeedVariant, OutputFormat, RenderMetadata, RenderedFeed, compress_gzip_bytes,
+    ExclusionRule, FeedVariant, OutputFormat, RenderMetadata, RenderedFeed,
     feed_etag_with_categories,
 };
 use crate::domain::strict_ancestors;
@@ -154,23 +154,15 @@ fn render_acl_with_categories<'a>(
         body.push_str(domain);
         body.push('\n');
     }
-    let gzip_body = Some(compress_gzip_bytes(body.as_bytes())?);
     let variant = FeedVariant::List { leading_dot };
-    Ok(RenderedFeed {
+    let etag = feed_etag_with_categories(
+        meta.endpoint_id,
         format,
-        etag: feed_etag_with_categories(
-            meta.endpoint_id,
-            format,
-            variant,
-            selected_categories,
-            body.as_bytes(),
-        ),
-        body: axum::body::Bytes::from(body),
-        archive: None,
-        gzip_body,
-        last_modified,
-        domain_count: domains.len(),
-    })
+        variant,
+        selected_categories,
+        body.as_bytes(),
+    );
+    super::finish_text_feed(format, body, etag, last_modified, domains.len())
 }
 
 pub(crate) fn render_squidguard<'a>(
