@@ -43,6 +43,12 @@ pub const TRUSTED_PROXIES_ENV: &str = "TRUSTED_PROXIES";
 pub const INITIAL_MASTER_KEY_HEX_LEN: usize = 64;
 
 const BOOT_GRACE_PERIOD: Duration = Duration::from_secs(60);
+const MAX_SECRET_FILE_BYTES: u64 = 64 * 1024;
+
+/// Failure while loading a value from `<VAR>_FILE` or `/run/secrets/<var>`.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[error("{0}")]
+pub struct SecretFileError(pub String);
 
 /// One entry in `TRUSTED_PROXIES`: a literal network or a DNS hostname.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -128,9 +134,9 @@ impl TrustedProxies {
     /// Parses `TRUSTED_PROXIES` from the environment (or secret file).
     ///
     /// # Errors
-    /// Returns [`InvalidTrustedProxies`] if any entry is syntactically invalid.
-    pub fn from_env() -> Result<Self, InvalidTrustedProxies> {
-        let Some(raw) = get_secret_or_env(TRUSTED_PROXIES_ENV) else {
+    /// Returns [`RuntimeConfigError`] if secret-file loading fails or any entry is invalid.
+    pub fn from_env() -> Result<Self, RuntimeConfigError> {
+        let Some(raw) = get_secret_or_env(TRUSTED_PROXIES_ENV)? else {
             return Ok(Self::default());
         };
         match parse_trusted_proxies(&raw) {
@@ -144,7 +150,7 @@ impl TrustedProxies {
                         invalid.reason
                     );
                 }
-                Err(InvalidTrustedProxies { entries })
+                Err(InvalidTrustedProxies { entries }.into())
             }
         }
     }
@@ -312,6 +318,9 @@ pub fn resolve_client_ip(
 /// Invalid startup configuration.
 #[derive(Debug, thiserror::Error)]
 pub enum RuntimeConfigError {
+    /// A secret file could not be loaded safely.
+    #[error(transparent)]
+    SecretFile(#[from] SecretFileError),
     /// A proxy entry failed validation.
     #[error(transparent)]
     TrustedProxies(#[from] InvalidTrustedProxies),
@@ -324,7 +333,7 @@ pub enum RuntimeConfigError {
 }
 
 fn retention_days(name: &'static str, default: i64) -> Result<i64, RuntimeConfigError> {
-    let Some(raw) = get_secret_or_env(name) else {
+    let Some(raw) = get_secret_or_env(name)? else {
         return Ok(default);
     };
     parse_retention_days(name, &raw)
@@ -338,12 +347,11 @@ fn parse_retention_days(name: &'static str, raw: &str) -> Result<i64, RuntimeCon
 }
 
 fn require_encryption() -> Result<bool, RuntimeConfigError> {
-    match get_secret_or_env("DNS_LIST_REQUIRE_ENCRYPTION")
-        .or_else(|| get_secret_or_env("REQUIRE_ENCRYPTION_KEY"))
-        .as_deref()
-        .map(str::to_ascii_lowercase)
-        .as_deref()
-    {
+    let raw = match get_secret_or_env("DNS_LIST_REQUIRE_ENCRYPTION")? {
+        Some(value) => Some(value),
+        None => get_secret_or_env("REQUIRE_ENCRYPTION_KEY")?,
+    };
+    match raw.as_deref().map(str::to_ascii_lowercase).as_deref() {
         None | Some("false" | "0" | "no") => Ok(false),
         Some("true" | "1" | "yes") => Ok(true),
         Some(_) => Err(RuntimeConfigError::EncryptionFlag),
@@ -353,9 +361,9 @@ fn require_encryption() -> Result<bool, RuntimeConfigError> {
 /// Reads the path prefix used when a reverse proxy forwards the original path.
 ///
 /// # Errors
-/// Returns an error for malformed paths or paths containing routing syntax.
+/// Returns an error for unreadable secret files, malformed paths, or paths containing routing syntax.
 pub fn http_mount_path() -> Result<Option<String>, std::io::Error> {
-    let path = get_secret_or_env("HTTP_MOUNT_PATH");
+    let path = get_secret_or_env("HTTP_MOUNT_PATH").map_err(std::io::Error::other)?;
     match path.as_deref() {
         None | Some("/") => Ok(None),
         Some(path) if valid_mount_path(path) => Ok(Some(path.to_owned())),
@@ -445,7 +453,7 @@ impl RuntimeConfig {
         let defaults = Self::default();
         let trusted_proxies = TrustedProxies::from_env()?;
 
-        let allow_private_feed_targets = get_secret_or_env("ALLOW_PRIVATE_FEED_TARGETS")
+        let allow_private_feed_targets = get_secret_or_env("ALLOW_PRIVATE_FEED_TARGETS")?
             .is_some_and(|v| matches!(v.to_ascii_lowercase().as_str(), "1" | "true" | "yes"));
 
         Ok(Self {
@@ -453,23 +461,23 @@ impl RuntimeConfig {
             signature_max_age_seconds: parse_or_warn(
                 "SIGNATURE_MAX_AGE_SECONDS",
                 defaults.signature_max_age_seconds,
-            )
+            )?
             .max(1),
             max_decompressed_bytes: parse_or_warn(
                 "MAX_DECOMPRESSED_BYTES",
                 defaults.max_decompressed_bytes,
-            )
+            )?
             .max(1024),
-            protected_suffixes: get_secret_or_env("SIMPLY_DNS_PROTECTED_SUFFIXES")
+            protected_suffixes: get_secret_or_env("SIMPLY_DNS_PROTECTED_SUFFIXES")?
                 .iter()
                 .flat_map(|value| value.split(|ch: char| ch == ',' || ch.is_ascii_whitespace()))
                 .filter_map(crate::domain::normalize_domain)
                 .collect(),
-            export_dir: get_secret_or_env("EXPORT_DIR").map(Into::into),
+            export_dir: get_secret_or_env("EXPORT_DIR")?.map(Into::into),
             fetch_timeout_seconds: parse_or_warn(
                 "FETCH_TIMEOUT_SECONDS",
                 defaults.fetch_timeout_seconds,
-            )
+            )?
             .max(1),
             sync_log_retention_days: retention_days(
                 "SYNC_LOG_RETENTION_DAYS",
@@ -482,67 +490,144 @@ impl RuntimeConfig {
             retention_sweep_seconds: parse_or_warn(
                 "RETENTION_SWEEP_SECONDS",
                 defaults.retention_sweep_seconds,
-            )
+            )?
             .clamp(1, 86_400),
             require_encryption: require_encryption()?,
             allow_private_feed_targets,
             feed_rate_limit_max_requests: parse_or_warn(
                 "FEED_RATE_LIMIT_MAX_REQUESTS",
                 defaults.feed_rate_limit_max_requests,
-            )
+            )?
             .clamp(1, crate::ratelimit::MAX_REQUESTS_PER_SCOPE),
             feed_rate_limit_window_seconds: parse_or_warn(
                 "FEED_RATE_LIMIT_WINDOW_SECONDS",
                 defaults.feed_rate_limit_window_seconds,
-            )
+            )?
             .max(1),
             scheduler_tick_seconds: parse_or_warn(
                 "SCHEDULER_TICK_SECONDS",
                 defaults.scheduler_tick_seconds,
-            )
+            )?
             .max(1),
         })
     }
 }
 
 /// Resolves a secret or configuration value in precedence order:
-/// 1. `<VAR>_FILE`
-/// 2. `/run/secrets/<var_lowercase>`
+/// 1. `<VAR>_FILE` (fail-closed if missing, unreadable, invalid UTF-8, oversized, or empty)
+/// 2. `/run/secrets/<var_lowercase>` (falls through on `NotFound`, otherwise fail-closed)
 /// 3. `<VAR>`
-#[must_use]
-pub fn get_secret_or_env(var_name: &str) -> Option<String> {
-    if let Ok(file_path) = std::env::var(format!("{var_name}_FILE")) {
+///
+/// # Errors
+/// Returns [`SecretFileError`] without echoing the raw file path if `<VAR>_FILE` or an existing
+/// `/run/secrets/<var_lowercase>` entry cannot be read safely within 64 KiB or is empty.
+pub fn get_secret_or_env(var_name: &str) -> Result<Option<String>, SecretFileError> {
+    read_secret_or_env_with(
+        var_name,
+        &|name| std::env::var(name).ok(),
+        std::path::Path::new("/run/secrets"),
+    )
+}
+
+fn read_bounded_secret_file(
+    label: &str,
+    path: &std::path::Path,
+) -> Result<Result<String, std::io::ErrorKind>, SecretFileError> {
+    use std::io::Read;
+
+    let meta = match std::fs::metadata(path) {
+        Ok(meta) => meta,
+        Err(err) => return Ok(Err(err.kind())),
+    };
+    if !meta.is_file() {
+        return Err(SecretFileError(format!(
+            "{label} secret path is not a regular file"
+        )));
+    }
+    let file = match std::fs::File::open(path) {
+        Ok(file) => file,
+        Err(err) => return Ok(Err(err.kind())),
+    };
+    let mut buf = Vec::new();
+    file.take(MAX_SECRET_FILE_BYTES + 1)
+        .read_to_end(&mut buf)
+        .map_err(|err| {
+            SecretFileError(format!(
+                "{label} secret file could not be read ({})",
+                err.kind()
+            ))
+        })?;
+    if u64::try_from(buf.len()).is_ok_and(|len| len > MAX_SECRET_FILE_BYTES) {
+        return Err(SecretFileError(format!(
+            "{label} secret file exceeds maximum size ({MAX_SECRET_FILE_BYTES} bytes)"
+        )));
+    }
+    let content = String::from_utf8(buf)
+        .map_err(|_| SecretFileError(format!("{label} secret file is not valid UTF-8")))?;
+    let trimmed = content.trim();
+    if trimmed.is_empty() {
+        return Err(SecretFileError(format!("{label} secret file is empty")));
+    }
+    Ok(Ok(trimmed.to_owned()))
+}
+
+fn read_secret_or_env_with<F>(
+    var_name: &str,
+    get_env: &F,
+    secrets_dir: &std::path::Path,
+) -> Result<Option<String>, SecretFileError>
+where
+    F: Fn(&str) -> Option<String>,
+{
+    let file_var = format!("{var_name}_FILE");
+    if let Some(file_path) = get_env(&file_var) {
         let trimmed = file_path.trim();
-        if !trimmed.is_empty()
-            && let Ok(content) = std::fs::read_to_string(trimmed)
-        {
-            let trimmed_content = content.trim().to_owned();
-            if !trimmed_content.is_empty() {
-                return Some(trimmed_content);
+        if !trimmed.is_empty() {
+            return match read_bounded_secret_file(&file_var, std::path::Path::new(trimmed))? {
+                Ok(content) => Ok(Some(content)),
+                Err(kind) => Err(SecretFileError(format!(
+                    "{file_var} references unreadable secret file ({kind})"
+                ))),
+            };
+        }
+    }
+
+    let default_label = format!("/run/secrets/{}", var_name.to_ascii_lowercase());
+    let default_path = secrets_dir.join(var_name.to_ascii_lowercase());
+    match std::fs::symlink_metadata(&default_path) {
+        Ok(_) => match read_bounded_secret_file(&default_label, &default_path)? {
+            Ok(content) => return Ok(Some(content)),
+            Err(kind) => {
+                return Err(SecretFileError(format!(
+                    "{default_label} exists or is mounted but could not be read ({kind})"
+                )));
             }
+        },
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+        Err(err) => {
+            return Err(SecretFileError(format!(
+                "{default_label} exists or is mounted but could not be inspected ({})",
+                err.kind()
+            )));
         }
     }
 
-    let default_path = format!("/run/secrets/{}", var_name.to_ascii_lowercase());
-    if let Ok(content) = std::fs::read_to_string(&default_path) {
-        let trimmed_content = content.trim().to_owned();
-        if !trimmed_content.is_empty() {
-            return Some(trimmed_content);
-        }
-    }
-
-    std::env::var(var_name)
-        .ok()
+    Ok(get_env(var_name)
         .map(|s| s.trim().to_owned())
-        .filter(|s| !s.is_empty())
+        .filter(|s| !s.is_empty()))
 }
 
 /// Resolves the HTTP listen socket address from `BIND_HOST`/`HOST` and `PORT` (default `0.0.0.0:3005`).
-#[must_use]
-pub fn resolve_bind_addr() -> SocketAddr {
-    let host = get_secret_or_env("BIND_HOST").or_else(|| get_secret_or_env("HOST"));
-    let port = get_secret_or_env("PORT");
-    parse_bind_addr(host.as_deref(), port.as_deref())
+///
+/// # Errors
+/// Returns [`SecretFileError`] if a referenced secret file cannot be read safely.
+pub fn resolve_bind_addr() -> Result<SocketAddr, SecretFileError> {
+    let host = match get_secret_or_env("BIND_HOST")? {
+        Some(value) => Some(value),
+        None => get_secret_or_env("HOST")?,
+    };
+    let port = get_secret_or_env("PORT")?;
+    Ok(parse_bind_addr(host.as_deref(), port.as_deref()))
 }
 
 /// Parses optional `host` and `port` strings with safe fallback to `0.0.0.0:3005`.
@@ -607,13 +692,19 @@ pub fn validate_bootstrap_hex_secret(
     Ok(Some(candidate.to_owned()))
 }
 
-fn parse_or_warn<T: std::str::FromStr + std::fmt::Display>(name: &str, default: T) -> T {
-    match get_secret_or_env(name) {
-        Some(raw) => raw.parse::<T>().unwrap_or_else(|_| {
-            tracing::warn!("Invalid value for {name}: {raw:?} — falling back to {default}");
+fn parse_or_warn<T: std::str::FromStr + std::fmt::Display>(
+    name: &str,
+    default: T,
+) -> Result<T, SecretFileError> {
+    match get_secret_or_env(name)? {
+        Some(raw) => Ok(raw.parse::<T>().unwrap_or_else(|_| {
+            tracing::warn!(
+                "Invalid value for {name} (len {}) — falling back to {default}",
+                raw.len()
+            );
             default
-        }),
-        None => default,
+        })),
+        None => Ok(default),
     }
 }
 
@@ -823,5 +914,140 @@ mod tests {
         ] {
             assert!(!valid_mount_path(raw), "{raw}");
         }
+    }
+
+    #[test]
+    fn secret_file_loading_fails_closed_and_bounds_size() -> TestResult {
+        let dir = tempfile::tempdir()?;
+        let secrets_dir = dir.path().join("run_secrets");
+        std::fs::create_dir(&secrets_dir)?;
+
+        let file_secret = dir.path().join("explicit_secret");
+        std::fs::write(&file_secret, "  from-file  \n")?;
+        std::fs::write(secrets_dir.join("api_token"), "from-run-secrets\n")?;
+        let env_map = std::collections::HashMap::from([
+            ("API_TOKEN_FILE", file_secret.to_string_lossy().into_owned()),
+            ("API_TOKEN", "from-env".to_owned()),
+        ]);
+        assert_eq!(
+            read_secret_or_env_with("API_TOKEN", &|k| env_map.get(k).cloned(), &secrets_dir)?,
+            Some("from-file".to_owned())
+        );
+
+        let missing_path = dir.path().join("missing-private-name");
+        let missing_map = std::collections::HashMap::from([
+            (
+                "API_TOKEN_FILE",
+                missing_path.to_string_lossy().into_owned(),
+            ),
+            ("API_TOKEN", "should-not-fallback".to_owned()),
+        ]);
+        let err =
+            read_secret_or_env_with("API_TOKEN", &|k| missing_map.get(k).cloned(), &secrets_dir)
+                .err()
+                .ok_or("expected missing _FILE error")?;
+        assert!(!err.0.contains("missing-private-name"));
+        assert!(err.0.contains("API_TOKEN_FILE"));
+
+        let empty_file = dir.path().join("empty_secret");
+        std::fs::write(&empty_file, "  \n\t ")?;
+        let empty_map = std::collections::HashMap::from([(
+            "API_TOKEN_FILE",
+            empty_file.to_string_lossy().into_owned(),
+        )]);
+        assert!(
+            read_secret_or_env_with("API_TOKEN", &|k| empty_map.get(k).cloned(), &secrets_dir)
+                .is_err()
+        );
+
+        let oversized_file = dir.path().join("oversized_secret");
+        std::fs::write(
+            &oversized_file,
+            vec![b'a'; usize::try_from(MAX_SECRET_FILE_BYTES + 1)?],
+        )?;
+        let oversized_map = std::collections::HashMap::from([(
+            "API_TOKEN_FILE",
+            oversized_file.to_string_lossy().into_owned(),
+        )]);
+        assert!(
+            read_secret_or_env_with(
+                "API_TOKEN",
+                &|k| oversized_map.get(k).cloned(),
+                &secrets_dir
+            )
+            .is_err()
+        );
+
+        let invalid_utf8_file = dir.path().join("invalid_utf8_secret");
+        std::fs::write(&invalid_utf8_file, [0xff, 0xfe])?;
+        let utf8_map = std::collections::HashMap::from([(
+            "API_TOKEN_FILE",
+            invalid_utf8_file.to_string_lossy().into_owned(),
+        )]);
+        assert!(
+            read_secret_or_env_with("API_TOKEN", &|k| utf8_map.get(k).cloned(), &secrets_dir)
+                .is_err()
+        );
+
+        // /run/secrets NotFound falls through to env var.
+        let empty_secrets = dir.path().join("empty_run_secrets");
+        std::fs::create_dir(&empty_secrets)?;
+        let fallback_map =
+            std::collections::HashMap::from([("API_TOKEN", "  from-env  ".to_owned())]);
+        assert_eq!(
+            read_secret_or_env_with(
+                "API_TOKEN",
+                &|k| fallback_map.get(k).cloned(),
+                &empty_secrets
+            )?,
+            Some("from-env".to_owned())
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn existing_invalid_run_secrets_entries_fail_closed() -> TestResult {
+        let dir = tempfile::tempdir()?;
+        let fallback_map =
+            std::collections::HashMap::from([("API_TOKEN", "  from-env  ".to_owned())]);
+
+        // Existing empty /run/secrets file fails closed instead of falling through.
+        let empty_secrets = dir.path().join("empty_run_secrets");
+        std::fs::create_dir(&empty_secrets)?;
+        std::fs::write(empty_secrets.join("api_token"), "\n")?;
+        assert!(
+            read_secret_or_env_with(
+                "API_TOKEN",
+                &|k| fallback_map.get(k).cloned(),
+                &empty_secrets
+            )
+            .is_err()
+        );
+        // Existing directory at /run/secrets/<var> fails closed.
+        let dir_secrets = dir.path().join("dir_run_secrets");
+        std::fs::create_dir_all(dir_secrets.join("api_token"))?;
+        assert!(
+            read_secret_or_env_with("API_TOKEN", &|k| fallback_map.get(k).cloned(), &dir_secrets)
+                .is_err()
+        );
+        // Broken symlink at /run/secrets/<var> fails closed instead of falling through.
+        #[cfg(unix)]
+        {
+            let link_secrets = dir.path().join("link_run_secrets");
+            std::fs::create_dir(&link_secrets)?;
+            std::os::unix::fs::symlink(
+                dir.path().join("does-not-exist"),
+                link_secrets.join("api_token"),
+            )?;
+            assert!(
+                read_secret_or_env_with(
+                    "API_TOKEN",
+                    &|k| fallback_map.get(k).cloned(),
+                    &link_secrets
+                )
+                .is_err()
+            );
+        }
+        Ok(())
     }
 }

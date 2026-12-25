@@ -211,10 +211,12 @@ pub async fn security_headers_middleware(req: Request<Body>, next: Next) -> Resp
         header::REFERRER_POLICY,
         HeaderValue::from_static("no-referrer"),
     );
+    headers.insert(header::X_FRAME_OPTIONS, HeaderValue::from_static("DENY"));
     headers.insert(
         header::CONTENT_SECURITY_POLICY,
         HeaderValue::from_static(concat!(
-            "default-src 'self'; script-src 'self'; style-src 'self'; connect-src 'self'; ",
+            "default-src 'self'; script-src 'self'; style-src 'self'; ",
+            "img-src 'self'; font-src 'self'; connect-src 'self'; ",
             "object-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'"
         )),
     );

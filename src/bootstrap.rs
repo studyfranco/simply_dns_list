@@ -24,7 +24,7 @@ pub(super) fn prepare(
             signing_secret: secret.to_owned(),
         });
     }
-    let destination = config::get_secret_or_env("MASTER_BOOTSTRAP_FILE")
+    let destination = config::get_secret_or_env("MASTER_BOOTSTRAP_FILE")?
         .unwrap_or_else(|| "data/master-bootstrap.json".to_owned());
     prepare_file(Path::new(&destination), initial_key, initial_secret)
 }

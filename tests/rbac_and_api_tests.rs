@@ -2025,8 +2025,11 @@ async fn browser_and_signed_api_apply_cache_and_security_headers() {
         );
         assert_eq!(headers["referrer-policy"], "no-referrer");
         assert_eq!(headers["x-content-type-options"], "nosniff");
+        assert_eq!(headers["x-frame-options"], "DENY");
         let csp = headers["content-security-policy"].to_str().expect("CSP");
         assert!(csp.contains("default-src 'self'"));
+        assert!(csp.contains("img-src 'self'"));
+        assert!(csp.contains("font-src 'self'"));
         assert!(csp.contains("frame-ancestors 'none'"));
         assert!(!csp.contains("unsafe-inline"));
         assert!(!headers.contains_key("access-control-allow-origin"));

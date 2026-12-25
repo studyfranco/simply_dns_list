@@ -140,6 +140,9 @@ pub enum CryptoError {
     /// AEAD seal failed.
     #[error("Encryption failed")]
     EncryptionFailed,
+    /// Reading the encryption key secret file failed.
+    #[error(transparent)]
+    SecretFile(#[from] crate::config::SecretFileError),
 }
 
 /// At-rest cipher protecting signing secrets, feed tokens and upstream credentials.
@@ -163,10 +166,12 @@ impl SecretCipher {
     /// Builds [`SecretCipher`] using `DNS_LIST_ENCRYPTION_KEY` or `ENCRYPTION_KEY`.
     ///
     /// # Errors
-    /// Returns [`CryptoError::InvalidKey`] if set to a malformed hex key.
+    /// Returns [`CryptoError`] if secret-file loading fails or the key is malformed hex.
     pub fn from_env() -> Result<Self, CryptoError> {
-        let configured = crate::config::get_secret_or_env(KEY_ENV_VAR)
-            .or_else(|| crate::config::get_secret_or_env("ENCRYPTION_KEY"));
+        let configured = match crate::config::get_secret_or_env(KEY_ENV_VAR)? {
+            Some(value) => Some(value),
+            None => crate::config::get_secret_or_env("ENCRYPTION_KEY")?,
+        };
         match configured {
             Some(raw) => Self::from_hex_key(raw.trim()),
             None => Ok(Self::Plaintext),

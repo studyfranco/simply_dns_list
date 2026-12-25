@@ -64,7 +64,7 @@ async fn bootstrap_master_key(
     }
 
     let credentials = bootstrap::prepare(initial_master_key, initial_master_secret)?;
-    let bound_ip = config::get_secret_or_env("BOOTSTRAP_SUBNET")
+    let bound_ip = config::get_secret_or_env("BOOTSTRAP_SUBNET")?
         .unwrap_or_else(|| "0.0.0.0/0,::/0".to_owned());
     let now = simply_dns_list::timestamps::now_utc();
 
@@ -161,16 +161,18 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let initial_master_key = config::validate_bootstrap_hex_secret(
         "INITIAL_MASTER_KEY",
-        config::get_secret_or_env("INITIAL_MASTER_KEY").as_deref(),
+        config::get_secret_or_env("INITIAL_MASTER_KEY")?.as_deref(),
     )?;
-    let raw_master_secret = config::get_secret_or_env("INITIAL_MASTER_SECRET")
-        .or_else(|| config::get_secret_or_env("INITIAL_MASTER_SIGNING_SECRET"));
+    let raw_master_secret = match config::get_secret_or_env("INITIAL_MASTER_SECRET")? {
+        Some(value) => Some(value),
+        None => config::get_secret_or_env("INITIAL_MASTER_SIGNING_SECRET")?,
+    };
     let initial_master_secret = config::validate_bootstrap_hex_secret(
         "INITIAL_MASTER_SECRET",
         raw_master_secret.as_deref(),
     )?;
 
-    let db_url = config::get_secret_or_env("DATABASE_URL")
+    let db_url = config::get_secret_or_env("DATABASE_URL")?
         .unwrap_or_else(|| config::DEFAULT_DATABASE_URL.to_owned());
 
     let cipher = crypto::SecretCipher::from_env()?;
@@ -224,7 +226,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let shutdown_db = state.db.clone();
     let app = with_http_mount(create_app(state), mount_path.as_deref());
-    let addr = config::resolve_bind_addr();
+    let addr = config::resolve_bind_addr()?;
     let listener = TcpListener::bind(addr).await?;
     let bound = listener.local_addr().unwrap_or(addr);
     tracing::info!("simply_dns_list listening on http://{bound}");
