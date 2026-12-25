@@ -2336,25 +2336,7 @@ fn protocol_or_parser_boundary(path: &Path, line: &str, value: &str) -> bool {
         {
             true
         }
-        "scripts/test_e2e.sh" => {
-            dotted_call(line, value)
-                || matches!(
-                    value,
-                    "action.do"
-                        | "group.group"
-                        | "bomb.zip"
-                        | "bootstrap-test.log"
-                        | "dstdomain.domains"
-                        | "feed-single.zip"
-                        | "feed.zip"
-                        | "list.domains"
-                        | "member.name"
-                        | "opnsense-squid.domains"
-                        | "truncated.zip"
-                        | "v6-rejected.sh"
-                        | "generated-master.json"
-                )
-        }
+        "scripts/test_e2e.sh" => e2e_script_boundary(line, value),
         ".forgejo/workflows/update-readme-each-month.yml" | "scripts/verify_convergence.sh" => {
             matches!(value, "user.email" | "user.name") && line.contains("git config ")
                 || matches!(value, "step-1.sh" | "step-2.sh") && line.contains("$fixture/")
@@ -2367,8 +2349,7 @@ fn protocol_or_parser_boundary(path: &Path, line: &str, value: &str) -> bool {
             (value == "github.event.repository.name"
                 && line.contains("${{")
                 && line.contains("github.event.repository.name"))
-                || (value == "api.github.com"
-                    && line.contains("--api-base https://api.github.com"))
+                || (value == "api.github.com" && line.contains("--api-base https://api.github.com"))
         }
         "src/decompress.rs" => value == "inner.zip" && line.contains("inner_zip.into_inner()"),
         "src/parsers/csv_parser.rs" => value == "a.sh" && line.contains("example"),
@@ -2390,6 +2371,26 @@ fn protocol_or_parser_boundary(path: &Path, line: &str, value: &str) -> bool {
         "tests/api_integration.rs" => value == "cdn." && line.contains("!html.contains"),
         _ => false,
     }
+}
+
+fn e2e_script_boundary(line: &str, value: &str) -> bool {
+    dotted_call(line, value)
+        || matches!(
+            value,
+            "action.do"
+                | "group.group"
+                | "bomb.zip"
+                | "bootstrap-test.log"
+                | "dstdomain.domains"
+                | "feed-single.zip"
+                | "feed.zip"
+                | "list.domains"
+                | "member.name"
+                | "opnsense-squid.domains"
+                | "truncated.zip"
+                | "v6-rejected.sh"
+                | "generated-master.json"
+        )
 }
 
 fn doc_or_workflow_boundary(file: &str, line: &str, value: &str) -> bool {

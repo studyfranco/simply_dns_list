@@ -524,9 +524,51 @@ impl RuntimeConfig {
 pub fn get_secret_or_env(var_name: &str) -> Result<Option<String>, SecretFileError> {
     read_secret_or_env_with(
         var_name,
-        &|name| std::env::var(name).ok(),
+        &env_var_utf8,
         std::path::Path::new("/run/secrets"),
     )
+}
+
+fn env_var_utf8(name: &str) -> Result<Option<String>, SecretFileError> {
+    std::env::var_os(name)
+        .map(|value| {
+            value
+                .into_string()
+                .map_err(|_| SecretFileError(format!("{name} is not valid UTF-8")))
+        })
+        .transpose()
+}
+
+#[cfg(all(
+    target_os = "linux",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+fn open_secret_file(path: &std::path::Path) -> std::io::Result<std::fs::File> {
+    use std::os::unix::fs::OpenOptionsExt as _;
+
+    #[cfg(target_arch = "x86_64")]
+    const O_NOFOLLOW: i32 = 0x2_0000;
+    #[cfg(target_arch = "aarch64")]
+    const O_NOFOLLOW: i32 = 0x8000;
+    const O_NONBLOCK: i32 = 0x800;
+    const O_CLOEXEC: i32 = 0x8_0000;
+
+    std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)
+        .open(path)
+}
+
+#[cfg(not(all(
+    target_os = "linux",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+)))]
+fn open_secret_file(path: &std::path::Path) -> std::io::Result<std::fs::File> {
+    let meta = std::fs::symlink_metadata(path)?;
+    if meta.file_type().is_symlink() {
+        return Err(std::io::Error::from(std::io::ErrorKind::InvalidInput));
+    }
+    std::fs::File::open(path)
 }
 
 fn read_bounded_secret_file(
@@ -535,19 +577,21 @@ fn read_bounded_secret_file(
 ) -> Result<Result<String, std::io::ErrorKind>, SecretFileError> {
     use std::io::Read;
 
-    let meta = match std::fs::metadata(path) {
-        Ok(meta) => meta,
+    let file = match open_secret_file(path) {
+        Ok(file) => file,
         Err(err) => return Ok(Err(err.kind())),
     };
+    let meta = file.metadata().map_err(|err| {
+        SecretFileError(format!(
+            "{label} secret file metadata could not be inspected ({})",
+            err.kind()
+        ))
+    })?;
     if !meta.is_file() {
         return Err(SecretFileError(format!(
             "{label} secret path is not a regular file"
         )));
     }
-    let file = match std::fs::File::open(path) {
-        Ok(file) => file,
-        Err(err) => return Ok(Err(err.kind())),
-    };
     let mut buf = Vec::new();
     file.take(MAX_SECRET_FILE_BYTES + 1)
         .read_to_end(&mut buf)
@@ -577,10 +621,10 @@ fn read_secret_or_env_with<F>(
     secrets_dir: &std::path::Path,
 ) -> Result<Option<String>, SecretFileError>
 where
-    F: Fn(&str) -> Option<String>,
+    F: Fn(&str) -> Result<Option<String>, SecretFileError>,
 {
     let file_var = format!("{var_name}_FILE");
-    if let Some(file_path) = get_env(&file_var) {
+    if let Some(file_path) = get_env(&file_var)? {
         let trimmed = file_path.trim();
         if !trimmed.is_empty() {
             return match read_bounded_secret_file(&file_var, std::path::Path::new(trimmed))? {
@@ -612,7 +656,7 @@ where
         }
     }
 
-    Ok(get_env(var_name)
+    Ok(get_env(var_name)?
         .map(|s| s.trim().to_owned())
         .filter(|s| !s.is_empty()))
 }
@@ -930,7 +974,7 @@ mod tests {
             ("API_TOKEN", "from-env".to_owned()),
         ]);
         assert_eq!(
-            read_secret_or_env_with("API_TOKEN", &|k| env_map.get(k).cloned(), &secrets_dir)?,
+            read_secret_or_env_with("API_TOKEN", &|k| Ok(env_map.get(k).cloned()), &secrets_dir)?,
             Some("from-file".to_owned())
         );
 
@@ -942,10 +986,13 @@ mod tests {
             ),
             ("API_TOKEN", "should-not-fallback".to_owned()),
         ]);
-        let err =
-            read_secret_or_env_with("API_TOKEN", &|k| missing_map.get(k).cloned(), &secrets_dir)
-                .err()
-                .ok_or("expected missing _FILE error")?;
+        let err = read_secret_or_env_with(
+            "API_TOKEN",
+            &|k| Ok(missing_map.get(k).cloned()),
+            &secrets_dir,
+        )
+        .err()
+        .ok_or("expected missing _FILE error")?;
         assert!(!err.0.contains("missing-private-name"));
         assert!(err.0.contains("API_TOKEN_FILE"));
 
@@ -956,8 +1003,12 @@ mod tests {
             empty_file.to_string_lossy().into_owned(),
         )]);
         assert!(
-            read_secret_or_env_with("API_TOKEN", &|k| empty_map.get(k).cloned(), &secrets_dir)
-                .is_err()
+            read_secret_or_env_with(
+                "API_TOKEN",
+                &|k| Ok(empty_map.get(k).cloned()),
+                &secrets_dir
+            )
+            .is_err()
         );
 
         let oversized_file = dir.path().join("oversized_secret");
@@ -972,7 +1023,7 @@ mod tests {
         assert!(
             read_secret_or_env_with(
                 "API_TOKEN",
-                &|k| oversized_map.get(k).cloned(),
+                &|k| Ok(oversized_map.get(k).cloned()),
                 &secrets_dir
             )
             .is_err()
@@ -985,7 +1036,7 @@ mod tests {
             invalid_utf8_file.to_string_lossy().into_owned(),
         )]);
         assert!(
-            read_secret_or_env_with("API_TOKEN", &|k| utf8_map.get(k).cloned(), &secrets_dir)
+            read_secret_or_env_with("API_TOKEN", &|k| Ok(utf8_map.get(k).cloned()), &secrets_dir)
                 .is_err()
         );
 
@@ -997,11 +1048,27 @@ mod tests {
         assert_eq!(
             read_secret_or_env_with(
                 "API_TOKEN",
-                &|k| fallback_map.get(k).cloned(),
+                &|k| Ok(fallback_map.get(k).cloned()),
                 &empty_secrets
             )?,
             Some("from-env".to_owned())
         );
+
+        // Non-UTF-8 env var fails closed instead of returning None.
+        let err = read_secret_or_env_with(
+            "API_TOKEN",
+            &|k| {
+                if k == "API_TOKEN" {
+                    Err(SecretFileError(format!("{k} is not valid UTF-8")))
+                } else {
+                    Ok(None)
+                }
+            },
+            &empty_secrets,
+        )
+        .err()
+        .ok_or("expected non-UTF-8 env error")?;
+        assert!(err.0.contains("API_TOKEN"));
         Ok(())
     }
 
@@ -1018,7 +1085,7 @@ mod tests {
         assert!(
             read_secret_or_env_with(
                 "API_TOKEN",
-                &|k| fallback_map.get(k).cloned(),
+                &|k| Ok(fallback_map.get(k).cloned()),
                 &empty_secrets
             )
             .is_err()
@@ -1027,10 +1094,14 @@ mod tests {
         let dir_secrets = dir.path().join("dir_run_secrets");
         std::fs::create_dir_all(dir_secrets.join("api_token"))?;
         assert!(
-            read_secret_or_env_with("API_TOKEN", &|k| fallback_map.get(k).cloned(), &dir_secrets)
-                .is_err()
+            read_secret_or_env_with(
+                "API_TOKEN",
+                &|k| Ok(fallback_map.get(k).cloned()),
+                &dir_secrets
+            )
+            .is_err()
         );
-        // Broken symlink at /run/secrets/<var> fails closed instead of falling through.
+        // Broken symlink and valid symlink at /run/secrets/<var> or via _FILE fail closed (O_NOFOLLOW).
         #[cfg(unix)]
         {
             let link_secrets = dir.path().join("link_run_secrets");
@@ -1042,8 +1113,35 @@ mod tests {
             assert!(
                 read_secret_or_env_with(
                     "API_TOKEN",
-                    &|k| fallback_map.get(k).cloned(),
+                    &|k| Ok(fallback_map.get(k).cloned()),
                     &link_secrets
+                )
+                .is_err()
+            );
+
+            let target_file = dir.path().join("real_secret");
+            std::fs::write(&target_file, "secret-value\n")?;
+            let valid_link_secrets = dir.path().join("valid_link_run_secrets");
+            std::fs::create_dir(&valid_link_secrets)?;
+            let symlink_path = valid_link_secrets.join("api_token");
+            std::os::unix::fs::symlink(&target_file, &symlink_path)?;
+            assert!(
+                read_secret_or_env_with(
+                    "API_TOKEN",
+                    &|k| Ok(fallback_map.get(k).cloned()),
+                    &valid_link_secrets
+                )
+                .is_err()
+            );
+            let file_link_map = std::collections::HashMap::from([(
+                "API_TOKEN_FILE",
+                symlink_path.to_string_lossy().into_owned(),
+            )]);
+            assert!(
+                read_secret_or_env_with(
+                    "API_TOKEN",
+                    &|k| Ok(file_link_map.get(k).cloned()),
+                    &dir.path().join("absent_run_secrets")
                 )
                 .is_err()
             );

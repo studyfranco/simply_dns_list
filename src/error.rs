@@ -107,7 +107,9 @@ impl IntoResponse for AppError {
             let mut body = json!({ "error": message });
             if let (Some(object), Some(extra)) = (body.as_object_mut(), details.as_object()) {
                 for (key, val) in extra {
-                    object.insert(key.clone(), val.clone());
+                    if key != "error" {
+                        object.insert(key.clone(), val.clone());
+                    }
                 }
             }
             return (StatusCode::CONFLICT, Json(body)).into_response();
@@ -182,5 +184,24 @@ mod tests {
         for code in [5, 261, 1062, 1452] {
             assert!(!is_mysql_contention(code));
         }
+    }
+
+    #[tokio::test]
+    async fn conflict_with_details_does_not_override_error_key()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let response = AppError::ConflictWithDetails {
+            message: "original conflict".to_owned(),
+            details: serde_json::json!({
+                "error": "overwritten",
+                "count": 2
+            }),
+        }
+        .into_response();
+        assert_eq!(response.status(), StatusCode::CONFLICT);
+        let bytes = axum::body::to_bytes(response.into_body(), 1024).await?;
+        let json: serde_json::Value = serde_json::from_slice(&bytes)?;
+        assert_eq!(json["error"], "original conflict");
+        assert_eq!(json["count"], 2);
+        Ok(())
     }
 }

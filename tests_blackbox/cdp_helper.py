@@ -17,6 +17,7 @@ import hashlib
 import json
 import os
 import re
+import select
 import shutil
 import socket
 import struct
@@ -329,54 +330,78 @@ class HeadlessChromium:
             stderr=subprocess.STDOUT,
             text=True,
         )
-        assert self.proc.stdout is not None
-        deadline = time.monotonic() + 15.0
-        while time.monotonic() < deadline:
-            line = self.proc.stdout.readline()
-            if not line:
-                if self.proc.poll() is not None:
-                    raise RuntimeError(
-                        f"Chromium exited early with code {self.proc.returncode}: {''.join(self._stderr_lines)}"
-                    )
-                time.sleep(0.05)
-                continue
-            self._stderr_lines.append(line)
-            m = re.search(r"DevTools listening on ws://127\.0\.0\.1:(\d+)/", line)
-            if m:
-                self.debug_port = int(m.group(1))
-                break
-        if self.debug_port is None:
-            raise RuntimeError(
-                "Timed out waiting for Chromium DevTools port: " + "".join(self._stderr_lines)
-            )
+        try:
+            assert self.proc.stdout is not None
+            deadline = time.monotonic() + 15.0
+            while time.monotonic() < deadline:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    break
+                ready, _, _ = select.select([self.proc.stdout], [], [], min(0.2, remaining))
+                if not ready:
+                    if self.proc.poll() is not None:
+                        raise RuntimeError(
+                            f"Chromium exited early with code {self.proc.returncode}: {''.join(self._stderr_lines)}"
+                        )
+                    continue
+                line = self.proc.stdout.readline()
+                if not line:
+                    if self.proc.poll() is not None:
+                        raise RuntimeError(
+                            f"Chromium exited early with code {self.proc.returncode}: {''.join(self._stderr_lines)}"
+                        )
+                    time.sleep(0.05)
+                    continue
+                self._stderr_lines.append(line)
+                m = re.search(r"DevTools listening on ws://127\.0\.0\.1:(\d+)/", line)
+                if m:
+                    self.debug_port = int(m.group(1))
+                    break
+            if self.debug_port is None:
+                raise RuntimeError(
+                    "Timed out waiting for Chromium DevTools port: " + "".join(self._stderr_lines)
+                )
 
-        def _drain_chromium_output() -> None:
-            assert self.proc is not None and self.proc.stdout is not None
-            for ln in self.proc.stdout:
-                self._stderr_lines.append(ln)
+            def _drain_chromium_output() -> None:
+                assert self.proc is not None and self.proc.stdout is not None
+                for ln in self.proc.stdout:
+                    self._stderr_lines.append(ln)
 
-        threading.Thread(target=_drain_chromium_output, daemon=True).start()
+            threading.Thread(target=_drain_chromium_output, daemon=True).start()
 
-        with urllib.request.urlopen(f"http://127.0.0.1:{self.debug_port}/json/list", timeout=5) as resp:
-            targets = json.loads(resp.read().decode("utf-8"))
-        page_targets = [t for t in targets if t.get("type") == "page" and t.get("webSocketDebuggerUrl")]
-        if not page_targets:
-            raise RuntimeError(f"No CDP page target found: {targets}")
+            with urllib.request.urlopen(f"http://127.0.0.1:{self.debug_port}/json/list", timeout=5) as resp:
+                targets = json.loads(resp.read().decode("utf-8"))
+            page_targets = [t for t in targets if t.get("type") == "page" and t.get("webSocketDebuggerUrl")]
+            if not page_targets:
+                raise RuntimeError(f"No CDP page target found: {targets}")
 
-        self.page = CDPPage(page_targets[0]["webSocketDebuggerUrl"])
-        self.page.call("Page.enable")
-        self.page.call("Runtime.enable")
-        self.page.call("Log.enable")
-        return self.page
+            self.page = CDPPage(page_targets[0]["webSocketDebuggerUrl"])
+            self.page.call("Page.enable")
+            self.page.call("Runtime.enable")
+            self.page.call("Log.enable")
+            return self.page
+        except BaseException:
+            self._cleanup()
+            raise
+
+    def _cleanup(self) -> None:
+        if self.page is not None:
+            try:
+                self.page.close()
+            finally:
+                self.page = None
+        if self.proc is not None:
+            try:
+                if self.proc.poll() is None:
+                    self.proc.terminate()
+                    try:
+                        self.proc.wait(timeout=5)
+                    except subprocess.TimeoutExpired:
+                        self.proc.kill()
+                        self.proc.wait(timeout=5)
+            finally:
+                self.proc = None
+        shutil.rmtree(self.user_data_dir, ignore_errors=True)
 
     def __exit__(self, *_: Any) -> None:
-        if self.page is not None:
-            self.page.close()
-        if self.proc is not None:
-            self.proc.terminate()
-            try:
-                self.proc.wait(timeout=5)
-            except subprocess.TimeoutExpired:
-                self.proc.kill()
-                self.proc.wait(timeout=5)
-        shutil.rmtree(self.user_data_dir, ignore_errors=True)
+        self._cleanup()
