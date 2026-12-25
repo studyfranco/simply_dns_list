@@ -58,8 +58,8 @@ PY
 pre_push_policy() {
     local script="$1/scripts/pre_push.sh"
     grep -Eq 'cargo fmt( --all)? -- --check' "$script" &&
-        grep -Eq 'cargo clippy( --locked)? --all-targets -- -D warnings' "$script" &&
-        grep -Eq 'cargo test( --locked)?([[:space:]]|$)' "$script" &&
+        grep -Eq 'cargo clippy --all-targets -- -D warnings' "$script" &&
+        grep -Eq 'cargo test([[:space:]]|$)' "$script" &&
         grep -Fq 'cargo audit --deny warnings' "$script" &&
         grep -Fq '0 failed; 0 ignored' "$script" &&
         grep -Fq 'bash -n scripts/test_e2e.sh' "$script"
@@ -67,7 +67,7 @@ pre_push_policy() {
 
 dns_gate_delegation() {
     local entry
-    for entry in .githooks/pre-push .github/workflows/ci.yml .github/workflows/docker-publish.yml scripts/test_e2e.sh; do
+    for entry in .githooks/pre-push .github/workflows/ci.yml .github/workflows/docker-publish.yml .forgejo/workflows/forgejo-package.yml scripts/test_e2e.sh; do
         grep -Fq 'scripts/pre_push.sh' "$entry" || return 1
     done
 }

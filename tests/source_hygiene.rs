@@ -180,6 +180,13 @@ fn manifest_policy(source: &str) -> Vec<String> {
     {
         violations.push("lints.rust.unsafe_code must be forbid".to_owned());
     }
+    if level(
+        get(&["lints", "rust", "missing_docs", "level"])
+            .or_else(|| get(&["lints", "rust", "missing_docs"])),
+    ) != "warn"
+    {
+        violations.push("lints.rust.missing_docs must be warn".to_owned());
+    }
     for (lint, priority) in [("all", "-2"), ("pedantic", "-1")] {
         if lint_level(lint) != "warn" {
             violations.push(format!("lints.clippy.{lint} must be warn"));
@@ -260,6 +267,7 @@ fn manifest_policy_rejects_drift() {
         edition = '2024' # A comment is not a key.
         [lints.rust]
         unsafe_code = "forbid"
+        missing_docs = "warn"
         [lints.clippy]
         all = { priority = -2, level = 'warn' }
         pedantic = { level = "warn", priority = -1 }
@@ -279,6 +287,11 @@ fn manifest_policy_rejects_drift() {
             "package.rust-version",
         ),
         ("forbid", "warn", "unsafe_code"),
+        (
+            "missing_docs = \"warn\"",
+            "missing_docs = \"allow\"",
+            "missing_docs",
+        ),
         ("level = 'warn'", "level = 'allow'", "clippy.all"),
         ("priority = -2", "priority = 0", "clippy.all"),
         ("priority = -1", "priority = 0", "clippy.pedantic"),
@@ -1792,6 +1805,7 @@ fn dependency_lockfile_and_rust_paths_exclude_removed_crates() {
 #[test]
 fn workflows_hooks_and_metadata_files_exist() {
     for required in [
+        ".forgejo/workflows/forgejo-package.yml",
         ".forgejo/workflows/update-readme-each-month.yml",
         ".github/workflows/ci.yml",
         ".github/workflows/docker-publish.yml",
@@ -1809,7 +1823,9 @@ fn workflows_hooks_and_metadata_files_exist() {
         "docs/specs/FEATURES.md",
         "docs/contracts/UI_CONTRACT.md",
         "docs/contracts/API_REFERENCE.md",
+        "docs/contracts/RBAC_MODEL.md",
         "docs/contracts/SCHEMA.MD",
+        "docs/architecture/FILE_MAP.MD",
         "scripts/verify_req_traceability.sh",
         "tests_blackbox/run_blackbox.py",
         ".agents/skills/use-dns-list/SKILL.md",
@@ -1818,9 +1834,16 @@ fn workflows_hooks_and_metadata_files_exist() {
     }
 }
 
+fn audit_exclusion_violation(source: &str) -> bool {
+    let line_continuation = regex(r"\\[ \t]*\r?\n");
+    let normalized = line_continuation.replace_all(source, " ");
+    let ignored = regex(r#"(?mi)--ignore\s+(?:['"])?RUSTSEC-|["']?\bignore\b["']?\s*[:=]"#);
+    ignored.is_match(&normalized)
+}
+
 #[test]
 fn cargo_audit_has_no_advisory_exclusions() {
-    let ignored = regex(r"(?mi)--ignore\s+(?:['\x22])?RUSTSEC-|\bignore\s*=|^\s*ignore\s*:");
+    let rustsec = regex(r"(?i)RUSTSEC");
     let yaml_filter = |path: &PathBuf| {
         matches!(
             path.extension().and_then(|extension| extension.to_str()),
@@ -1848,11 +1871,104 @@ fn cargo_audit_has_no_advisory_exclusions() {
     for path in paths {
         let source = std::fs::read_to_string(&path).expect("read audit policy input");
         assert!(
-            !ignored.is_match(&source),
+            !audit_exclusion_violation(&source),
             "advisory exclusion in {}",
             path.display()
         );
+        assert!(
+            !rustsec.is_match(&source),
+            "RUSTSEC reference in {}",
+            path.display()
+        );
     }
+    assert!(audit_exclusion_violation(
+        r#""ignore" = ["RUSTSEC-2024-0001"]"#
+    ));
+    assert!(audit_exclusion_violation(
+        r"'ignore' = ['RUSTSEC-2024-0001']"
+    ));
+    assert!(audit_exclusion_violation(
+        r#""ignore": ["RUSTSEC-2024-0001"]"#
+    ));
+    assert!(audit_exclusion_violation(
+        "cargo audit --ignore \\\nRUSTSEC-2024-0001\n"
+    ));
+    assert!(!audit_exclusion_violation("[advisories]\n"));
+}
+
+fn unpinned_workflow_uses(source: &str) -> Vec<(usize, String)> {
+    let uses_key = regex(r"(?:^\s*(?:-\s*)?|[{,]\s*)uses:\s*(.*)$");
+    let scalar_value = regex(r#"^(?:'([^']*)'|"([^"]*)"|([^\s#,}'"]+))(?:\s*(?:#.*|[,}].*)?)$"#);
+    let pinned_sha = regex(r"^[^@\s]+@[0-9a-f]{40}$");
+    source
+        .lines()
+        .enumerate()
+        .filter_map(|(idx, line)| {
+            if line.trim_start().starts_with('#') {
+                return None;
+            }
+            let rest = uses_key.captures(line)?.get(1)?.as_str().trim();
+            let target = scalar_value
+                .captures(rest)
+                .and_then(|caps| caps.get(1).or_else(|| caps.get(2)).or_else(|| caps.get(3)))
+                .map_or(rest, |m| m.as_str());
+            if target.starts_with("./") || pinned_sha.is_match(target) {
+                None
+            } else {
+                Some((idx + 1, target.to_owned()))
+            }
+        })
+        .collect()
+}
+
+#[test]
+fn workflows_pin_actions_to_full_commit_shas() {
+    let yaml_filter = |path: &PathBuf| {
+        matches!(
+            path.extension().and_then(|extension| extension.to_str()),
+            Some("yml" | "yaml")
+        )
+    };
+    let workflow_files: Vec<PathBuf> = files_under(".github/workflows", true)
+        .into_iter()
+        .chain(files_under(".forgejo/workflows", true))
+        .filter(yaml_filter)
+        .collect();
+    assert!(!workflow_files.is_empty(), "expected CI workflow files");
+    for path in workflow_files {
+        let source = read(path.to_str().expect("UTF-8 workflow path"));
+        let unpinned = unpinned_workflow_uses(&source);
+        assert_eq!(
+            unpinned,
+            Vec::new(),
+            "unpinned action reference in {}: {unpinned:?}",
+            path.display()
+        );
+    }
+    for bad in [
+        "      - uses: actions/checkout@main\n",
+        "      - uses: actions/checkout@v4\n",
+        "      - uses: actions/checkout@v4   \n",
+        "      - uses: \"actions/checkout@v4\"   \n",
+        "      - uses: actions/checkout@v4#comment\n",
+        "      - { uses: actions/checkout@v4 }\n",
+        "      - { name: check, uses: actions/checkout@v4 }\n",
+        "      - uses: |\n          actions/checkout@v4\n",
+    ] {
+        assert_eq!(unpinned_workflow_uses(bad).len(), 1, "missed: {bad:?}");
+    }
+    assert_eq!(
+        unpinned_workflow_uses(
+            "      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0\n"
+        ),
+        Vec::new()
+    );
+    assert_eq!(
+        unpinned_workflow_uses(
+            "      - { uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 }\n"
+        ),
+        Vec::new()
+    );
 }
 
 fn documented_ip(ip: std::net::IpAddr) -> bool {
@@ -2181,6 +2297,9 @@ fn protocol_or_parser_boundary(path: &Path, line: &str, value: &str) -> bool {
                 && line.trim().strip_prefix("REGISTRY: ") == Some(value))
                 || (value == "github.actor" && line.contains("${{ github.actor }}"))
         }
+        ".forgejo/workflows/forgejo-package.yml"
+        | "docs/architecture/FILE_MAP.MD"
+        | "docs/contracts/RBAC_MODEL.md" => doc_or_workflow_boundary(file, line, value),
         "Cargo.lock" => {
             let host = ["github", "com"].join(".");
             let registry = ["crates", "io"].join(".");
@@ -2258,6 +2377,22 @@ fn protocol_or_parser_boundary(path: &Path, line: &str, value: &str) -> bool {
                     || line.contains("user name@auth.example.net"))
         }
         "tests/api_integration.rs" => value == "cdn." && line.contains("!html.contains"),
+        _ => false,
+    }
+}
+
+fn doc_or_workflow_boundary(file: &str, line: &str, value: &str) -> bool {
+    match file {
+        ".forgejo/workflows/forgejo-package.yml" => {
+            value == "github.event.repository.name"
+                && line.contains("${{ github.event.repository.name }}")
+        }
+        "docs/architecture/FILE_MAP.MD" => {
+            value == "v1.plain" && line.contains("XChaCha20-Poly1305")
+        }
+        "docs/contracts/RBAC_MODEL.md" => {
+            value == "caller.id" && line.contains("owner_key_id == caller.id")
+        }
         _ => false,
     }
 }

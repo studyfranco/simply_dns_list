@@ -25,7 +25,26 @@ awk '
     }
 ' "$test_log"
 
-[ -f Cargo.lock ] || cargo generate-lockfile --quiet
+rm -f Cargo.lock
+cargo generate-lockfile --quiet
+python3 -B - <<'PY'
+from pathlib import Path
+import sys
+import tomllib
+
+packages = tomllib.loads(Path("Cargo.lock").read_text())["package"]
+forbidden = sorted(
+    {
+        pkg["name"]
+        for pkg in packages
+        if pkg["name"] in {"chrono", "chrono-tz", "sea-orm-migration", "tokio-cron-scheduler"}
+        or pkg["name"].startswith("arrow")
+    }
+)
+if forbidden:
+    print(f"ERROR: forbidden crate(s) detected in Cargo.lock: {', '.join(forbidden)}", file=sys.stderr)
+    sys.exit(1)
+PY
 cargo audit --deny warnings
 bash -n scripts/test_e2e.sh
 bash -n scripts/verify_req_traceability.sh

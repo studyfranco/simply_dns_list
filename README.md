@@ -227,7 +227,7 @@ git config core.hooksPath .githooks
 ```
 
 The hook, CI, Docker publishing and E2E all call `pre_push.sh`. It checks formatting,
-locked Clippy and tests, zero-ignore audit and E2E shell syntax. Convergence exercises
+Clippy and tests, zero-ignore audit and E2E shell syntax. Convergence exercises
 the named authentication, authorization, credential, feed, retention, migration, release
 and Forgejo contracts. It reports sibling revisions and compares available local
 `simply_ip_sync` and `simply_ip_exporter` checkouts. Set `CONVERGENCE_REQUIRED_PEERS`
@@ -241,8 +241,8 @@ remove application tables in these databases.
 Set `CHROMIUM_NO_SANDBOX=1` for the local-fixture browser test when the runner lacks
 Chromium sandbox support.
 
-Release images build the audited lockfile using `cargo build --locked --release`.
-The build context includes the manifest, lockfile, source, assets and vendored patch.
+Release images build from the manifest using `cargo build --release`.
+The build context includes the manifest, source, assets and vendored patch (no `Cargo.lock`).
 Refresh the two pinned multi-architecture base digests in a reviewed change and run the
 shared gates and image builds before publishing.
 

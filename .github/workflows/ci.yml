@@ -6,16 +6,21 @@ on:
   pull_request:
     branches: [ "master" ]
 
+permissions:
+  contents: read
+
 jobs:
   quality-and-traceability:
     name: Quality & Traceability
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
 
       - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
         with:
           components: rustfmt, clippy
 
@@ -30,8 +35,29 @@ jobs:
 
       - name: Run cargo-audit
         run: |
-          [ -f Cargo.lock ] || cargo generate-lockfile --quiet
+          rm -f Cargo.lock && cargo generate-lockfile --quiet
+          python3 -B - <<'PY'
+          from pathlib import Path
+          import sys
+          import tomllib
+
+          packages = tomllib.loads(Path("Cargo.lock").read_text())["package"]
+          forbidden = sorted(
+              {
+                  pkg["name"]
+                  for pkg in packages
+                  if pkg["name"] in {"chrono", "chrono-tz", "sea-orm-migration", "tokio-cron-scheduler"}
+                  or pkg["name"].startswith("arrow")
+              }
+          )
+          if forbidden:
+              print(f"ERROR: forbidden crate(s) detected in Cargo.lock: {', '.join(forbidden)}", file=sys.stderr)
+              sys.exit(1)
+          PY
           cargo audit --deny warnings
+
+      - name: Check Python syntax
+        run: PYTHONDONTWRITEBYTECODE=1 python3 -B -m py_compile tests_blackbox/*.py scripts/*.py
 
       - name: Verify convergence contracts
         run: ./scripts/verify_convergence.sh
@@ -45,10 +71,12 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
 
       - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
         with:
           components: rustfmt, clippy
 
@@ -88,15 +116,17 @@ jobs:
           --health-interval 5s --health-timeout 5s --health-retries 20
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
       - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
         with:
           components: rustfmt, clippy
       - name: Install cargo-audit
         run: which cargo-audit || cargo install cargo-audit --locked
       - name: Install Chrome
-        uses: browser-actions/setup-chrome@v2
+        uses: browser-actions/setup-chrome@48ad923757ca74d66703209fe939badbdf80f2f4 # v2.2.0
         id: chrome
       - name: Build binary
         run: cargo build

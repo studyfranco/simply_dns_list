@@ -8,11 +8,14 @@ Companion references:
 - [docs/specs/FEATURES.md](docs/specs/FEATURES.md) — Observable requirements (`REQ-001`..`REQ-024`) with Gherkin scenarios.
 - [docs/contracts/API_REFERENCE.md](docs/contracts/API_REFERENCE.md) — Exact HTTP routes, `CANONICAL_V1` contract, DTO payloads, and error codes.
 - [docs/contracts/SCHEMA.MD](docs/contracts/SCHEMA.MD) — All 15 SeaORM tables, constraints, indexes, and SQLite PRAGMA settings.
+- [docs/contracts/RBAC_MODEL.md](docs/contracts/RBAC_MODEL.md) — `MasterPin` invariants, `can_manage_sources`/`can_export` grants, and route authorization matrix.
 - [docs/contracts/UI_CONTRACT.md](docs/contracts/UI_CONTRACT.md) — Stable DOM selector contract (`#id` / `[data-*]`) and viewports.
+- [docs/architecture/FILE_MAP.MD](docs/architecture/FILE_MAP.MD) — Concise inventory of backend modules, frontend assets, tests, workflows, and docs.
 
 ---
 
-Last Update: 2026-12-01
+## Last Update
+2026-12-25
 
 ## Architecture Overview
 
