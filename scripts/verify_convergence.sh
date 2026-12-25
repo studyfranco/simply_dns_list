@@ -67,9 +67,16 @@ pre_push_policy() {
 
 dns_gate_delegation() {
     local entry
-    for entry in .githooks/pre-push .github/workflows/ci.yml .github/workflows/docker-publish.yml .forgejo/workflows/forgejo-package.yml scripts/test_e2e.sh; do
+    for entry in .githooks/pre-push .github/workflows/ci.yml .github/workflows/docker-publish.yml scripts/test_e2e.sh; do
         grep -Fq 'scripts/pre_push.sh' "$entry" || return 1
     done
+    for entry in .forgejo/workflows/ci-fmt.yml .forgejo/workflows/ci-audit.yml .forgejo/workflows/ci-web.yml .forgejo/workflows/ci-rust.yml .forgejo/workflows/ci-e2e.yml .forgejo/workflows/github-ci-feedback.yml scripts/ci-dispatch.mjs; do
+        test -f "$entry" || return 1
+    done
+    grep -Fq 'cargo clippy --all-targets --offline -- -D warnings' .forgejo/workflows/ci-rust.yml &&
+        grep -Fq 'cargo test --offline --all-targets' .forgejo/workflows/ci-rust.yml &&
+        grep -Fq 'cargo build --release --offline --bins' .forgejo/workflows/ci-rust.yml &&
+        grep -Fq 'cargo audit --deny warnings' .forgejo/workflows/ci-audit.yml
 }
 
 locked_release_policy() {

@@ -1805,8 +1805,14 @@ fn dependency_lockfile_and_rust_paths_exclude_removed_crates() {
 #[test]
 fn workflows_hooks_and_metadata_files_exist() {
     for required in [
-        ".forgejo/workflows/forgejo-package.yml",
+        ".forgejo/workflows/ci-fmt.yml",
+        ".forgejo/workflows/ci-audit.yml",
+        ".forgejo/workflows/ci-web.yml",
+        ".forgejo/workflows/ci-rust.yml",
+        ".forgejo/workflows/ci-e2e.yml",
+        ".forgejo/workflows/github-ci-feedback.yml",
         ".forgejo/workflows/update-readme-each-month.yml",
+        "scripts/ci-dispatch.mjs",
         ".github/workflows/ci.yml",
         ".github/workflows/docker-publish.yml",
         "scripts/pre_push.sh",
@@ -2301,7 +2307,8 @@ fn protocol_or_parser_boundary(path: &Path, line: &str, value: &str) -> bool {
                 && line.trim().strip_prefix("REGISTRY: ") == Some(value))
                 || (value == "github.actor" && line.contains("${{ github.actor }}"))
         }
-        ".forgejo/workflows/forgejo-package.yml"
+        ".forgejo/workflows/ci-rust.yml"
+        | ".forgejo/workflows/ci-e2e.yml"
         | "docs/architecture/FILE_MAP.MD"
         | "docs/contracts/RBAC_MODEL.md" => doc_or_workflow_boundary(file, line, value),
         "Cargo.lock" => {
@@ -2403,7 +2410,7 @@ fn e2e_script_boundary(line: &str, value: &str) -> bool {
 
 fn doc_or_workflow_boundary(file: &str, line: &str, value: &str) -> bool {
     match file {
-        ".forgejo/workflows/forgejo-package.yml" => {
+        ".forgejo/workflows/ci-rust.yml" | ".forgejo/workflows/ci-e2e.yml" => {
             value == "github.event.repository.name"
                 && line.contains("${{ github.event.repository.name }}")
         }
@@ -2639,6 +2646,7 @@ fn source_distribution_policy_inputs() -> BTreeSet<PathBuf> {
                         || matches!(
                             ext,
                             "rs" | "js"
+                                | "mjs"
                                 | "css"
                                 | "html"
                                 | "svg"
@@ -2667,7 +2675,7 @@ fn first_party_files_use_reserved_placeholders_and_no_credentials() {
         let source = String::from_utf8_lossy(&bytes);
         let code = match path.extension().and_then(|extension| extension.to_str()) {
             Some("rs") => Some(rust_source(&source).code),
-            Some("js") => Some(javascript_identifier_code(&source)),
+            Some("js" | "mjs") => Some(javascript_identifier_code(&source)),
             _ => None,
         };
         let mut start = 0;

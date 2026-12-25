@@ -1,0 +1,51 @@
+name: CI Audit
+"on": [push, pull_request]
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+permissions:
+  contents: read
+jobs:
+  audit:
+    runs-on: e2e
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - name: Verify preinstalled cargo-audit
+        run: command -v cargo-audit >/dev/null || cargo install cargo-audit --locked
+      - name: Dependency vulnerability audit, forbidden crates, traceability and convergence contracts
+        run: |
+          rm -f Cargo.lock
+          cargo generate-lockfile --quiet
+          python3 -B - <<'PY'
+          from pathlib import Path
+          import sys
+          import tomllib
+
+          packages = tomllib.loads(Path("Cargo.lock").read_text())["package"]
+          forbidden = sorted(
+              {
+                  pkg["name"]
+                  for pkg in packages
+                  if pkg["name"] in {"chrono", "chrono-tz", "sea-orm-migration", "tokio-cron-scheduler"}
+                  or pkg["name"].startswith("arrow")
+              }
+          )
+          if forbidden:
+              print(f"ERROR: forbidden crate(s) detected in Cargo.lock: {', '.join(forbidden)}", file=sys.stderr)
+              sys.exit(1)
+          PY
+          cargo audit --deny warnings
+          ./scripts/verify_req_traceability.sh
+      - name: Dispatch Layer 2 (CI E2E) if all peer checks passed
+        if: success() && github.event_name == 'push' && github.ref == 'refs/heads/master'
+        env:
+          API_TOKEN: ${{ github.token }}
+          REG_TOKEN: ${{ secrets.REGISTRY_TOKEN }}
+          DISPATCH_REF: master
+          WAIT_CONTEXTS: "CI Rust / rust (push),CI Web / web (push),CI Fmt / fmt (push)"
+          DISPATCH_WORKFLOWS: "ci-e2e.yml"
+          DISPATCH_TARGET_RUN_TITLES: "CI E2E"
+        run: node scripts/ci-dispatch.mjs
