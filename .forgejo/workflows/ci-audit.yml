@@ -1,5 +1,38 @@
 name: CI Audit
-"on": [push, pull_request]
+on:
+  push:
+    branches: [master]
+    paths:
+      - 'src/**'
+      - 'tests/**'
+      - 'vendor/**'
+      - 'Cargo.toml'
+      - 'Cargo.lock'
+      - '.cargo/**'
+      - '.githooks/**'
+      - '.forgejo/workflows/**'
+      - '.github/workflows/**'
+      - 'scripts/**'
+      - 'Dockerfile*'
+      - 'docker-compose.yml'
+      - '.dockerignore'
+  pull_request:
+    branches: [master]
+    paths:
+      - 'src/**'
+      - 'tests/**'
+      - 'vendor/**'
+      - 'Cargo.toml'
+      - 'Cargo.lock'
+      - '.cargo/**'
+      - '.githooks/**'
+      - '.forgejo/workflows/**'
+      - '.github/workflows/**'
+      - 'scripts/**'
+      - 'Dockerfile*'
+      - 'docker-compose.yml'
+      - '.dockerignore'
+  workflow_dispatch:
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
@@ -12,10 +45,11 @@ jobs:
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
+          fetch-depth: 0
           persist-credentials: false
       - name: Verify preinstalled cargo-audit
         run: command -v cargo-audit >/dev/null || cargo install cargo-audit --locked
-      - name: Dependency vulnerability audit, forbidden crates, traceability and convergence contracts
+      - name: Dependency vulnerability audit, forbidden crates and traceability
         run: |
           rm -f Cargo.lock
           cargo generate-lockfile --quiet
@@ -45,6 +79,8 @@ jobs:
           API_TOKEN: ${{ github.token }}
           REG_TOKEN: ${{ secrets.REGISTRY_TOKEN }}
           DISPATCH_REF: master
+          GITHUB_EVENT_BEFORE: ${{ github.event.before }}
+          FILTER_PEERS_BY_PATHS: "true"
           WAIT_CONTEXTS: "CI Rust / rust (push),CI Web / web (push),CI Fmt / fmt (push)"
           DISPATCH_WORKFLOWS: "ci-e2e.yml"
           DISPATCH_TARGET_RUN_TITLES: "CI E2E"

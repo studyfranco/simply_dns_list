@@ -4,8 +4,19 @@ on:
   push:
     branches: [ "master" ]
     tags: [ 'v*.*.*' ]
+    paths-ignore:
+      - 'README.md'
+      - 'AGENT.MD'
+      - 'docs/**'
+      - '**.md'
   pull_request:
     branches: [ "master" ]
+    paths-ignore:
+      - 'README.md'
+      - 'AGENT.MD'
+      - 'docs/**'
+      - '**.md'
+  workflow_dispatch:
 
 env:
   REGISTRY: ghcr.io

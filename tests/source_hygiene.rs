@@ -1809,6 +1809,7 @@ fn workflows_hooks_and_metadata_files_exist() {
         ".forgejo/workflows/ci-audit.yml",
         ".forgejo/workflows/ci-web.yml",
         ".forgejo/workflows/ci-rust.yml",
+        ".forgejo/workflows/ci-docs.yml",
         ".forgejo/workflows/ci-e2e.yml",
         ".forgejo/workflows/github-ci-feedback.yml",
         ".forgejo/workflows/update-readme-each-month.yml",
@@ -1843,8 +1844,18 @@ fn workflows_hooks_and_metadata_files_exist() {
 fn audit_exclusion_violation(source: &str) -> bool {
     let line_continuation = regex(r"\\[ \t]*\r?\n");
     let normalized = line_continuation.replace_all(source, " ");
-    let ignored = regex(r#"(?mi)--ignore\s+(?:['"])?RUSTSEC-|["']?\bignore\b["']?\s*[:=]"#);
+    let ignored = regex(
+        r#"(?mi)--ignore\s+(?:['"])?RUSTSEC-|(?:^|[^A-Za-z0-9_-])["']?ignore["']?\s*[:=]"#,
+    );
     ignored.is_match(&normalized)
+}
+
+#[test]
+fn audit_exclusion_allows_paths_ignore_only() {
+    assert!(!audit_exclusion_violation("paths-ignore:\n  - 'docs/**'\n"));
+    assert!(audit_exclusion_violation("cargo audit --ignore RUSTSEC-2024-0001"));
+    assert!(audit_exclusion_violation("ignore = [\"RUSTSEC-2024-0001\"]"));
+    assert!(audit_exclusion_violation("\"ignore\": [\"RUSTSEC-2024-0001\"]"));
 }
 
 #[test]

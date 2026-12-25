@@ -22,6 +22,7 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           ref: ${{ inputs.head_sha || github.sha }}
+          fetch-depth: 0
           persist-credentials: false
       - name: Download and verify release binary from CI Rust
         shell: bash
@@ -54,13 +55,23 @@ jobs:
           trap 'rm -f -- "$CURL_CFG"' EXIT
           chmod 600 "$CURL_CFG"
           printf 'header = "Authorization: token %s"\n' "$TOKEN" > "$CURL_CFG"
-          PKG_COMMIT="$(curl -fsS --proto '=https' --tlsv1.2 --max-time 30 -K "$CURL_CFG" "${PKG_BASE}/commit.txt" | tr -d '[:space:]')"
+          PKG_COMMIT="$(curl -fsS --proto '=https' --proto-redir '=https' --globoff --tlsv1.2 --max-time 30 -K "$CURL_CFG" "${PKG_BASE}/commit.txt" | tr -d '[:space:]')"
+          [[ "$PKG_COMMIT" =~ ^[0-9a-fA-F]{40}$ ]] || { echo "Invalid PKG_COMMIT: $PKG_COMMIT" >&2; exit 1; }
           if [[ "${PKG_COMMIT,,}" != "${HEAD_SHA,,}" ]]; then
-            echo "Cached CI binary commit mismatch (got '$PKG_COMMIT', expected '$HEAD_SHA')" >&2
-            exit 1
+            if ! git merge-base --is-ancestor "$PKG_COMMIT" "$HEAD_SHA" 2>/dev/null; then
+              echo "Cached CI binary commit '$PKG_COMMIT' is not an ancestor of '$HEAD_SHA'" >&2
+              exit 1
+            fi
+            RUST_BUILD_CHANGES="$(git diff --name-only "$PKG_COMMIT" "$HEAD_SHA" | grep -E '^(src/|tests/|vendor/|Cargo\.toml$|Cargo\.lock$|\.cargo/|Dockerfile|docker-compose\.yml$|\.dockerignore$|\.githooks/)' || true)"
+            if [[ -n "$RUST_BUILD_CHANGES" ]]; then
+              echo "Cached CI binary commit mismatch (got '$PKG_COMMIT', expected '$HEAD_SHA') and Rust/build files changed:" >&2
+              echo "$RUST_BUILD_CHANGES" >&2
+              exit 1
+            fi
+            echo "Reusing verified CI binary from '$PKG_COMMIT' (no Rust/build files changed before '$HEAD_SHA')."
           fi
-          curl -fsS --proto '=https' --tlsv1.2 --max-time 60 -K "$CURL_CFG" -o .ci-bins/simply_dns_list "${PKG_BASE}/simply_dns_list"
-          curl -fsS --proto '=https' --tlsv1.2 --max-time 30 -K "$CURL_CFG" -o .ci-bins/SHA256SUMS "${PKG_BASE}/SHA256SUMS"
+          curl -fsS --proto '=https' --proto-redir '=https' --globoff --tlsv1.2 --max-time 60 -K "$CURL_CFG" -o .ci-bins/simply_dns_list "${PKG_BASE}/simply_dns_list"
+          curl -fsS --proto '=https' --proto-redir '=https' --globoff --tlsv1.2 --max-time 30 -K "$CURL_CFG" -o .ci-bins/SHA256SUMS "${PKG_BASE}/SHA256SUMS"
           (
             cd .ci-bins
             grep -E '^[0-9a-fA-F]{64}[ *]+simply_dns_list$' SHA256SUMS | sha256sum -c -
@@ -93,8 +104,8 @@ jobs:
             trap 'rm -f -- "$CURL_CFG"' EXIT
             chmod 600 "$CURL_CFG"
             printf 'header = "Authorization: token %s"\n' "$TOKEN" > "$CURL_CFG"
-            PKG_COMMIT="$(curl -fsS --proto '=https' --tlsv1.2 --max-time 30 -K "$CURL_CFG" "${PKG_BASE}/commit.txt" 2>/dev/null | tr -d '[:space:]' || true)"
+            PKG_COMMIT="$(curl -fsS --proto '=https' --proto-redir '=https' --globoff --tlsv1.2 --max-time 30 -K "$CURL_CFG" "${PKG_BASE}/commit.txt" 2>/dev/null | tr -d '[:space:]' || true)"
             if [[ "${PKG_COMMIT,,}" == "${HEAD_SHA,,}" ]]; then
-              curl -sS --proto '=https' --tlsv1.2 --max-time 30 -X DELETE -K "$CURL_CFG" -o /dev/null "$PKG_API"
+              curl -sS --proto '=https' --proto-redir '=https' --globoff --tlsv1.2 --max-time 30 -X DELETE -K "$CURL_CFG" -o /dev/null "$PKG_API"
             fi
           fi

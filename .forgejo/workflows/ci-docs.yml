@@ -1,0 +1,60 @@
+name: CI Docs
+on:
+  push:
+    branches: [master]
+    paths:
+      - 'README.md'
+      - 'AGENT.MD'
+      - 'docs/**'
+      - '**.md'
+      - '**.svg'
+  pull_request:
+    branches: [master]
+    paths:
+      - 'README.md'
+      - 'AGENT.MD'
+      - 'docs/**'
+      - '**.md'
+      - '**.svg'
+  workflow_dispatch:
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+permissions:
+  contents: read
+jobs:
+  docs:
+    runs-on: e2e
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - name: Lightweight documentation, index and SVG hygiene checks
+        run: |
+          python3 -B - <<'PY'
+          import os
+          import xml.etree.ElementTree as ET
+          from pathlib import Path
+          import sys
+
+          root_md = sorted(
+              os.path.basename(str(p)) for p in Path('.').iterdir()
+              if p.is_file() and p.suffix.lower() == '.md'
+          )
+          allowed = {'README.md', 'AGENT.MD'}
+          extra = [name for name in root_md if name not in allowed]
+          if extra:
+              print(f"ERROR: unexpected root markdown files: {extra}", file=sys.stderr)
+              sys.exit(1)
+          if not Path('docs/INDEX.md').is_file():
+              print("ERROR: missing docs/INDEX.md", file=sys.stderr)
+              sys.exit(1)
+          for svg in sorted(Path('.').rglob('*.svg')):
+              segments = os.path.normpath(str(svg)).split(os.sep)
+              if '.git' in segments or 'target' in segments or 'vendor' in segments:
+                  continue
+              ET.parse(svg)
+          print(f"OK: root markdown={root_md}, docs/INDEX.md present, SVGs well-formed")
+          PY
+          ./scripts/verify_req_traceability.sh
