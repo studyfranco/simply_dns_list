@@ -111,7 +111,7 @@ jobs:
               ;;
             *) BASE_URL="https://${BASE_URL}" ;;
           esac
-          [[ "$BASE_URL" =~ ^https://[A-Za-z0-9._:\[\]-]+$ ]] || { echo "Invalid REGISTRY_HOST/server_url" >&2; exit 1; }
+          [[ "$BASE_URL" =~ ^https://[][A-Za-z0-9._:-]+$ ]] || { echo "Invalid REGISTRY_HOST/server_url" >&2; exit 1; }
 
           SERVER_BASE="${SERVER_URL%/}"
           if [ "$BASE_URL" = "$SERVER_BASE" ]; then
