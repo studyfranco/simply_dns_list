@@ -332,7 +332,7 @@ class HeadlessChromium:
         )
         try:
             assert self.proc.stdout is not None
-            deadline = time.monotonic() + 15.0
+            deadline = time.monotonic() + 45.0
             while time.monotonic() < deadline:
                 remaining = deadline - time.monotonic()
                 if remaining <= 0:

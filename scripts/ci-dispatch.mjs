@@ -200,6 +200,14 @@ async function main() {
     }
   }
 
+  const branchUrl = `${GITHUB_SERVER_URL}/api/v1/repos/${GITHUB_REPOSITORY}/branches/${encodeURIComponent(DISPATCH_REF)}`;
+  const branch = await fetchJsonWithFallback(branchUrl).catch(() => null);
+  const tip = typeof branch?.commit?.id === 'string' ? branch.commit.id.trim() : '';
+  if (/^[0-9a-f]{40}$/i.test(tip) && tip.toLowerCase() !== sha.toLowerCase()) {
+    console.log(`Branch ${DISPATCH_REF} moved to ${tip}; skipping stale dispatch for ${sha}.`);
+    return;
+  }
+
   for (let i = 0; i < targets.length; i++) {
     const file = targets[i];
     const tctx = targetCtxs[i] || '';
