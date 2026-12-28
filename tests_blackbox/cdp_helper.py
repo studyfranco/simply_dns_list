@@ -313,14 +313,20 @@ class HeadlessChromium:
             "--no-first-run",
             "--no-default-browser-check",
             "--disable-background-networking",
+            "--disable-extensions",
+            "--disable-component-update",
+            "--disable-sync",
+            "--mute-audio",
+            "--disable-features=OptimizationHints,MediaRouter,Translate",
             "about:blank",
         ]
         if os.environ.get("CHROMIUM_NO_SANDBOX") == "1" or (hasattr(os, "geteuid") and os.geteuid() == 0):
             args.insert(2, "--no-sandbox")
 
         env = os.environ.copy()
-        # Clear inherited desktop D-Bus socket so headless Chromium does not stall on local HTTP navigation.
+        # Clear inherited desktop D-Bus sockets so headless Chromium does not stall on local HTTP navigation.
         env["DBUS_SESSION_BUS_ADDRESS"] = ""
+        env["DBUS_SYSTEM_BUS_ADDRESS"] = "disabled:"
         self._stderr_lines: list[str] = []
 
         self.proc = subprocess.Popen(
@@ -332,7 +338,7 @@ class HeadlessChromium:
         )
         try:
             assert self.proc.stdout is not None
-            deadline = time.monotonic() + 45.0
+            deadline = time.monotonic() + 90.0
             while time.monotonic() < deadline:
                 remaining = deadline - time.monotonic()
                 if remaining <= 0:
