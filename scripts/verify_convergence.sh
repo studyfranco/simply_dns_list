@@ -38,8 +38,7 @@ root = Path(sys.argv[1])
 manifest = tomllib.loads((root / "Cargo.toml").read_text())
 packages = tomllib.loads((root / "Cargo.lock").read_text())["package"]
 names = {p["name"] for p in packages}
-assert not names.intersection({"chrono", "chrono-tz", "sea-orm-migration", "tokio-cron-scheduler"})
-assert not any(name.startswith("arrow") for name in names)
+assert not names.intersection({"chrono-tz", "sea-orm-migration", "tokio-cron-scheduler"})
 assert manifest["package"]["edition"] == "2024" and "rust-version" not in manifest["package"]
 assert manifest["lints"]["rust"]["unsafe_code"] == "forbid"
 for lint, priority in (("all", -2), ("pedantic", -1)):
@@ -50,6 +49,7 @@ for crate in ("sea-orm", "sea-schema"):
     assert dep["default-features"] is False
     assert {"sqlx-sqlite", "sqlx-postgres", "sqlx-mysql"} <= set(dep["features"])
 assert {"with-time", "schema-sync"} <= set(manifest["dependencies"]["sea-orm"]["features"])
+assert "patch" not in manifest
 assert "local-offset" not in manifest["dependencies"]["time"]["features"]
 assert not tomllib.loads((root / ".cargo/audit.toml").read_text())["advisories"]
 PY
@@ -60,7 +60,9 @@ pre_push_policy() {
     grep -Eq 'cargo fmt( --all)? -- --check' "$script" &&
         grep -Eq 'cargo clippy --all-targets -- -D warnings' "$script" &&
         grep -Eq 'cargo test([[:space:]]|$)' "$script" &&
-        grep -Fq 'cargo audit --deny warnings' "$script" &&
+        grep -Fq 'cargo audit --deny warnings --ignore RUSTSEC-2026-0543' "$script" &&
+        grep -Fq -- '--target all -i chrono' "$script" &&
+        grep -Fq -- '-i arrow' "$script" &&
         grep -Fq '0 failed; 0 ignored' "$script" &&
         grep -Fq 'bash -n scripts/test_e2e.sh' "$script"
 }
@@ -76,7 +78,9 @@ dns_gate_delegation() {
     grep -Fq 'cargo clippy --all-targets --offline -- -D warnings' .forgejo/workflows/ci-rust.yml &&
         grep -Fq 'cargo test --offline --all-targets' .forgejo/workflows/ci-rust.yml &&
         grep -Fq 'cargo build --release --offline --bins' .forgejo/workflows/ci-rust.yml &&
-        grep -Fq 'cargo audit --deny warnings' .forgejo/workflows/ci-audit.yml
+        grep -Fq 'cargo audit --deny warnings --ignore RUSTSEC-2026-0543' .forgejo/workflows/ci-audit.yml &&
+        grep -Fq -- '--target all -i chrono' .forgejo/workflows/ci-audit.yml &&
+        grep -Fq -- '-i arrow' .forgejo/workflows/ci-audit.yml
 }
 
 locked_release_policy() {

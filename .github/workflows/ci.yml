@@ -50,15 +50,32 @@ jobs:
               {
                   pkg["name"]
                   for pkg in packages
-                  if pkg["name"] in {"chrono", "chrono-tz", "sea-orm-migration", "tokio-cron-scheduler"}
-                  or pkg["name"].startswith("arrow")
+                  if pkg["name"] in {"chrono-tz", "sea-orm-migration", "tokio-cron-scheduler"}
               }
           )
           if forbidden:
               print(f"ERROR: forbidden crate(s) detected in Cargo.lock: {', '.join(forbidden)}", file=sys.stderr)
               sys.exit(1)
           PY
-          cargo audit --deny warnings
+          for spec in "--target all -i chrono" "-i arrow"; do
+            tree_err="$(mktemp)"
+            if tree_out="$(cargo tree --quiet $spec 2>"$tree_err")"; then
+              if [ -n "$tree_out" ]; then
+                echo "ERROR: unallowed compiled dependency matched 'cargo tree $spec':" >&2
+                echo "$tree_out" >&2
+                rm -f "$tree_err"
+                exit 1
+              fi
+            elif ! grep -q 'did not match any packages' "$tree_err"; then
+              echo "ERROR: unexpected 'cargo tree $spec' failure:" >&2
+              cat "$tree_err" >&2
+              rm -f "$tree_err"
+              exit 1
+            fi
+            rm -f "$tree_err"
+          done
+          # cargo#10801 / sea-orm 2.0.4 weak edge, uncompiled
+          cargo audit --deny warnings --ignore RUSTSEC-2026-0543
 
       - name: Check Python syntax
         run: PYTHONDONTWRITEBYTECODE=1 python3 -B -m py_compile tests_blackbox/*.py scripts/*.py

@@ -126,7 +126,7 @@ async function dispatchOne(file) {
   throw lastErr || new Error(`Failed to dispatch ${file}`);
 }
 
-const RUST_PATH_RE = /^(src\/|tests\/|vendor\/|Cargo\.toml$|Cargo\.lock$|\.cargo\/|\.githooks\/|\.forgejo\/workflows\/|\.github\/workflows\/|scripts\/|Dockerfile|docker-compose\.yml$|\.dockerignore$)/;
+const RUST_PATH_RE = /^(src\/|tests\/|Cargo\.toml$|Cargo\.lock$|\.cargo\/|\.githooks\/|\.forgejo\/workflows\/|\.github\/workflows\/|scripts\/|Dockerfile|docker-compose\.yml$|\.dockerignore$)/;
 const WEB_PATH_RE = /^(static\/|public\/|frontend\/|tests_blackbox\/|scripts\/|\.forgejo\/workflows\/|\.github\/workflows\/|.*\.(html|css|js|mjs)$)/;
 const ZERO_SHA = '0000000000000000000000000000000000000000';
 

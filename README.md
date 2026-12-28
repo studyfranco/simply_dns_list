@@ -246,7 +246,7 @@ Chromium sandbox support.
 
 Release images build from `rust:slim` onto `docker-baseimages-debian:testing-minimal` (no base-image
 `@sha256:` digests, no hardcoded `USER`) using `cargo build --release`.
-The build context includes the manifest, source, assets and vendored patch (no `Cargo.lock`).
+The build context includes the manifest, source and assets (no `Cargo.lock`).
 Run the shared gates and image builds before publishing.
 
 ## License

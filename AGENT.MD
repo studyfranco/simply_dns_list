@@ -124,16 +124,21 @@ from the client connection, and configure `TRUSTED_PROXIES` for the proxy peers.
     PRAGMAs via `SqliteConnectOptions`, and use `.text()` for variable-length/sealed/URL/ACL
     columns. Use typed `LONGTEXT` columns on MySQL where the signed request limit exceeds `TEXT`.
   - Use `time` `0.3` UTC exclusively (`OffsetDateTime::now_utc()` / `PrimitiveDateTime` +
-    `crate::timestamps`). `chrono`, `chrono-tz`, `sea-orm-migration`, `tokio-cron-scheduler`, and
-    `time/local-offset` are strictly forbidden in `Cargo.toml` and `Cargo.lock`.
+    `crate::timestamps`). `chrono-tz`, `sea-orm-migration`, `tokio-cron-scheduler`, and
+    `time/local-offset` are strictly forbidden in `Cargo.toml` and `Cargo.lock`. `chrono` and
+    `arrow*` appear in `Cargo.lock` solely as uncompiled weak optional edges from `sea-orm 2.0.4`
+    (`cargo#10801`); `cargo tree --target all -i chrono` and `cargo tree -i arrow` must remain
+    empty, and direct `chrono::` imports in `src/`/`tests/` are forbidden.
 - **Vanilla WebUI (`static/`):**
   - Strictly vanilla HTML5 + CSS3 + ES/Browser JS (zero CDN assets, zero `fetch('/...')`,
     independent `requestBase()` and `signingBase` with `#login-api-base` override, KDE Plasma
     Breeze Dark `:root` tokens, `.container` `max-width: min(2400px, 96vw)`, no `transform` on
     `.container` / `.container.hidden`).
-- **Zero-Ignore Audit & Placeholder-Only Policy:**
-  - Zero `--ignore RUSTSEC-` flags or `.cargo/audit.toml` ignores across `.cargo/audit.toml`,
-    `.github/workflows/*`, `.forgejo/workflows/*`, `scripts/*.sh`, and `.githooks/*`.
+- **Scoped Audit & Placeholder-Only Policy:**
+  - Zero `.cargo/audit.toml` ignores and zero `--ignore RUSTSEC-` flags across
+    `.github/workflows/*`, `.forgejo/workflows/*`, `scripts/*.sh`, and `.githooks/*`, except the
+    single unmaintained advisory `--ignore RUSTSEC-2026-0543` (`cargo#10801` / `sea-orm 2.0.4`
+    weak edge, uncompiled) paired with the strict `cargo tree` checks above.
   - First-party source, tests, docs, skills, Compose files, scripts, and static assets use RFC 2606
     domains and RFC 5737 / RFC 3849 addresses. Loopback is reserved for local execution and
     fixtures. Keep protocol constants and parser boundary cases explicit.

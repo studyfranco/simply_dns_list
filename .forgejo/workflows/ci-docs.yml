@@ -52,7 +52,7 @@ jobs:
               sys.exit(1)
           for svg in sorted(Path('.').rglob('*.svg')):
               segments = os.path.normpath(str(svg)).split(os.sep)
-              if '.git' in segments or 'target' in segments or 'vendor' in segments:
+              if '.git' in segments or 'target' in segments:
                   continue
               ET.parse(svg)
           print(f"OK: root markdown={root_md}, docs/INDEX.md present, SVGs well-formed")

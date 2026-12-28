@@ -2,7 +2,6 @@ FROM rust:slim AS builder
 
 WORKDIR /app
 COPY Cargo.toml ./
-COPY vendor vendor
 COPY src src
 COPY static static
 

@@ -53,7 +53,3 @@ oxc_allocator = "=0.158.0"
 oxc_parser = "=0.158.0"
 oxc_span = "=0.158.0"
 regex = "1"
-
-[patch.crates-io]
-# Keep the unused Arrow integration out of the lockfile when enabling with-time.
-sea-orm = { path = "vendor/sea-orm" }

@@ -50,4 +50,4 @@ Concise map of backend modules, database layer, frontend assets, tests, CI workf
 - `docs/specs/{GOALS,FEATURES}.md` — Mission, `ext`/`isolate` boundary, security invariants, and `REQ-001`..`REQ-024` Gherkin specs.
 - `docs/contracts/{API_REFERENCE,RBAC_MODEL,UI_CONTRACT}.md` & `docs/contracts/SCHEMA.MD` — HTTP, RBAC, UI selector, and database contracts.
 - `.agents/skills/use-dns-list/SKILL.md` — Operational skill for integrating DNS/proxy consumers.
-- `vendor/sea-orm/` — Local SeaORM 2.0.4 patch excluding unused Arrow and `chrono` edges (see `vendor/sea-orm/PATCH.md`).
+- `docs/licenses/GPL-3.0.txt` — Full GPL-3.0 license text referenced by `LICENSE`.

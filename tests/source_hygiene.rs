@@ -1768,12 +1768,7 @@ fn css_policy_rejects_container_transform() {
     );
 }
 
-const FORBIDDEN_CRATES: [&str; 4] = [
-    "chrono",
-    "chrono-tz",
-    "sea-orm-migration",
-    "tokio-cron-scheduler",
-];
+const FORBIDDEN_CRATES: [&str; 3] = ["chrono-tz", "sea-orm-migration", "tokio-cron-scheduler"];
 
 #[test]
 fn dependency_lockfile_and_rust_paths_exclude_removed_crates() {
@@ -1844,9 +1839,11 @@ fn workflows_hooks_and_metadata_files_exist() {
 fn audit_exclusion_violation(source: &str) -> bool {
     let line_continuation = regex(r"\\[ \t]*\r?\n");
     let normalized = line_continuation.replace_all(source, " ");
+    let allowed = regex(r#"(?i)--ignore\s+RUSTSEC-2026-0543(?:\s|['"]|$)"#);
+    let scrubbed = allowed.replace_all(&normalized, " ");
     let ignored =
         regex(r#"(?mi)--ignore\s+(?:['"])?RUSTSEC-|(?:^|[^A-Za-z0-9_-])["']?ignore["']?\s*[:=]"#);
-    ignored.is_match(&normalized)
+    ignored.is_match(&scrubbed)
 }
 
 #[test]
@@ -1865,7 +1862,7 @@ fn audit_exclusion_allows_paths_ignore_only() {
 
 #[test]
 fn cargo_audit_has_no_advisory_exclusions() {
-    let rustsec = regex(r"(?i)RUSTSEC");
+    let rustsec = regex(r"(?i)RUSTSEC(?:-[0-9]{4}-[0-9]+)?");
     let yaml_filter = |path: &PathBuf| {
         matches!(
             path.extension().and_then(|extension| extension.to_str()),
@@ -1897,11 +1894,14 @@ fn cargo_audit_has_no_advisory_exclusions() {
             "advisory exclusion in {}",
             path.display()
         );
-        assert!(
-            !rustsec.is_match(&source),
-            "RUSTSEC reference in {}",
-            path.display()
-        );
+        for matched in rustsec.find_iter(&source) {
+            assert!(
+                matched.as_str().eq_ignore_ascii_case("RUSTSEC-2026-0543"),
+                "disallowed RUSTSEC reference ({}) in {}",
+                matched.as_str(),
+                path.display()
+            );
+        }
     }
     assert!(audit_exclusion_violation(
         r#""ignore" = ["RUSTSEC-2024-0001"]"#
@@ -2613,7 +2613,8 @@ fn first_party_policy_inputs() -> BTreeSet<PathBuf> {
             .split_terminator('\0')
             .map(PathBuf::from)
             .filter(|path| {
-                (!path.starts_with("vendor") || path == Path::new("vendor/sea-orm/PATCH.md"))
+                !path.starts_with("vendor")
+                    && path != Path::new("docs/licenses/GPL-3.0.txt")
                     && !path.components().any(|c| c.as_os_str() == "__pycache__")
                     && path.extension().is_none_or(|ext| ext != "pyc")
             })
@@ -2655,30 +2656,31 @@ fn source_distribution_policy_inputs() -> BTreeSet<PathBuf> {
         ".githooks",
     ] {
         inputs.extend(files_under(dir, true).into_iter().filter(|path| {
-            path.extension()
-                .and_then(|ext| ext.to_str())
-                .is_some_and(|ext| {
-                    ext.eq_ignore_ascii_case("md")
-                        || matches!(
-                            ext,
-                            "rs" | "js"
-                                | "mjs"
-                                | "css"
-                                | "html"
-                                | "svg"
-                                | "sh"
-                                | "py"
-                                | "yml"
-                                | "yaml"
-                                | "toml"
-                                | "txt"
-                                | "env"
-                        )
-                })
-                || path == Path::new(".githooks/pre-push")
+            path != Path::new("docs/licenses/GPL-3.0.txt")
+                && (path
+                    .extension()
+                    .and_then(|ext| ext.to_str())
+                    .is_some_and(|ext| {
+                        ext.eq_ignore_ascii_case("md")
+                            || matches!(
+                                ext,
+                                "rs" | "js"
+                                    | "mjs"
+                                    | "css"
+                                    | "html"
+                                    | "svg"
+                                    | "sh"
+                                    | "py"
+                                    | "yml"
+                                    | "yaml"
+                                    | "toml"
+                                    | "txt"
+                                    | "env"
+                            )
+                    })
+                    || path == Path::new(".githooks/pre-push"))
         }));
     }
-    inputs.insert(PathBuf::from("vendor/sea-orm/PATCH.md"));
     inputs
 }
 

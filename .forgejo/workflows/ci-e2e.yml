@@ -62,7 +62,7 @@ jobs:
               echo "Cached CI binary commit '$PKG_COMMIT' is not an ancestor of '$HEAD_SHA'" >&2
               exit 1
             fi
-            RUST_BUILD_CHANGES="$(git diff --name-only "$PKG_COMMIT" "$HEAD_SHA" | grep -E '^(src/|tests/|vendor/|Cargo\.toml$|Cargo\.lock$|\.cargo/|Dockerfile|docker-compose\.yml$|\.dockerignore$|\.githooks/)' || true)"
+            RUST_BUILD_CHANGES="$(git diff --name-only "$PKG_COMMIT" "$HEAD_SHA" | grep -E '^(src/|tests/|Cargo\.toml$|Cargo\.lock$|\.cargo/|Dockerfile|docker-compose\.yml$|\.dockerignore$|\.githooks/)' || true)"
             if [[ -n "$RUST_BUILD_CHANGES" ]]; then
               echo "Cached CI binary commit mismatch (got '$PKG_COMMIT', expected '$HEAD_SHA') and Rust/build files changed:" >&2
               echo "$RUST_BUILD_CHANGES" >&2
