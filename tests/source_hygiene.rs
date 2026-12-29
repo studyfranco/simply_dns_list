@@ -1918,6 +1918,31 @@ fn cargo_audit_has_no_advisory_exclusions() {
     assert!(!audit_exclusion_violation("[advisories]\n"));
 }
 
+#[test]
+fn ci_and_scripts_enforce_uncompiled_chrono_and_arrow_tree_guards() {
+    for gate in [
+        ".forgejo/workflows/ci-audit.yml",
+        ".github/workflows/ci.yml",
+        "scripts/pre_push.sh",
+        "scripts/test_e2e.sh",
+    ] {
+        let source = read(gate);
+        for needle in [
+            "[ -f Cargo.lock ] || cargo generate-lockfile --quiet",
+            "CARGO_TERM_COLOR=never",
+            "cargo tree --prefix none --format '{p}' --target all -i chrono",
+            "cargo tree --prefix none --format '{p}' --target all -i arrow",
+            "warning: nothing to print.",
+            "did not match any packages",
+        ] {
+            assert!(
+                source.contains(needle),
+                "{gate} is missing required uncompiled-crate guard: {needle}"
+            );
+        }
+    }
+}
+
 fn unpinned_workflow_uses(source: &str) -> Vec<(usize, String)> {
     let uses_key = regex(r"(?:^\s*(?:-\s*)?|[{,]\s*)uses:\s*(.*)$");
     let scalar_value = regex(r#"^(?:'([^']*)'|"([^"]*)"|([^\s#,}'"]+))(?:\s*(?:#.*|[,}].*)?)$"#);

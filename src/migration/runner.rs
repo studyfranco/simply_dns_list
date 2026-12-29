@@ -248,7 +248,7 @@ mod tests {
         run(&db).await?;
         let history_query = history::Entity::find().order_by_asc(history::Column::Version);
         let upgraded = history_query.clone().all(&db).await?;
-        assert_eq!(upgraded.len(), 5);
+        assert_eq!(upgraded.len(), 6);
         assert_eq!(
             upgraded.first(),
             Some(&history::Model {
@@ -299,7 +299,7 @@ mod tests {
             "{backend:?}: tests require an empty database"
         );
         run(db).await?;
-        assert_eq!(history::Entity::find().all(db).await?.len(), 5);
+        assert_eq!(history::Entity::find().all(db).await?.len(), 6);
         assert!(
             manager
                 .has_index("api_keys", "idx_api_keys_master_marker")

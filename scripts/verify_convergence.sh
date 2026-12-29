@@ -61,8 +61,8 @@ pre_push_policy() {
         grep -Eq 'cargo clippy --all-targets -- -D warnings' "$script" &&
         grep -Eq 'cargo test([[:space:]]|$)' "$script" &&
         grep -Fq 'cargo audit --deny warnings --ignore RUSTSEC-2026-0543' "$script" &&
-        grep -Fq -- '--target all -i chrono' "$script" &&
-        grep -Fq -- '-i arrow' "$script" &&
+        grep -Fq "cargo tree --prefix none --format '{p}' --target all -i chrono" "$script" &&
+        grep -Fq "cargo tree --prefix none --format '{p}' --target all -i arrow" "$script" &&
         grep -Fq '0 failed; 0 ignored' "$script" &&
         grep -Fq 'bash -n scripts/test_e2e.sh' "$script"
 }
@@ -79,8 +79,8 @@ dns_gate_delegation() {
         grep -Fq 'cargo test --offline --all-targets' .forgejo/workflows/ci-rust.yml &&
         grep -Fq 'cargo build --release --offline --bins' .forgejo/workflows/ci-rust.yml &&
         grep -Fq 'cargo audit --deny warnings --ignore RUSTSEC-2026-0543' .forgejo/workflows/ci-audit.yml &&
-        grep -Fq -- '--target all -i chrono' .forgejo/workflows/ci-audit.yml &&
-        grep -Fq -- '-i arrow' .forgejo/workflows/ci-audit.yml
+        grep -Fq "cargo tree --prefix none --format '{p}' --target all -i chrono" .forgejo/workflows/ci-audit.yml &&
+        grep -Fq "cargo tree --prefix none --format '{p}' --target all -i arrow" .forgejo/workflows/ci-audit.yml
 }
 
 locked_release_policy() {

@@ -57,23 +57,41 @@ jobs:
               print(f"ERROR: forbidden crate(s) detected in Cargo.lock: {', '.join(forbidden)}", file=sys.stderr)
               sys.exit(1)
           PY
-          for spec in "--target all -i chrono" "-i arrow"; do
-            tree_err="$(mktemp)"
-            if tree_out="$(cargo tree --quiet $spec 2>"$tree_err")"; then
-              if [ -n "$tree_out" ]; then
-                echo "ERROR: unallowed compiled dependency matched 'cargo tree $spec':" >&2
-                echo "$tree_out" >&2
-                rm -f "$tree_err"
+          [ -f Cargo.lock ] || cargo generate-lockfile --quiet
+          check_uncompiled() {
+            local label="$1"; shift
+            local out err_file err rc=0
+            err_file="$(mktemp)"
+            out="$(CARGO_TERM_COLOR=never "$@" 2>"$err_file")" || rc=$?
+            err="$(cat "$err_file")"
+            rm -f -- "$err_file"
+            if [ "$rc" -eq 0 ]; then
+              if [ -n "$out" ]; then
+                echo "ERROR: unallowed compiled dependency '${label}': $out" >&2
                 exit 1
               fi
-            elif ! grep -q 'did not match any packages' "$tree_err"; then
-              echo "ERROR: unexpected 'cargo tree $spec' failure:" >&2
-              cat "$tree_err" >&2
-              rm -f "$tree_err"
+              case "$err" in
+                *"warning: nothing to print."*) ;;
+                *)
+                  echo "ERROR: unexpected empty output from '$*' (stderr: $err)" >&2
+                  exit 1
+                  ;;
+              esac
+            elif [ "$rc" -eq 101 ]; then
+              case "$err" in
+                *"did not match any packages"*) ;;
+                *)
+                  echo "ERROR: unexpected '$*' failure (rc=$rc): $err" >&2
+                  exit 1
+                  ;;
+              esac
+            else
+              echo "ERROR: unexpected '$*' exit code $rc: $err" >&2
               exit 1
             fi
-            rm -f "$tree_err"
-          done
+          }
+          check_uncompiled chrono cargo tree --prefix none --format '{p}' --target all -i chrono
+          check_uncompiled arrow cargo tree --prefix none --format '{p}' --target all -i arrow
           # cargo#10801 / sea-orm 2.0.4 weak edge, uncompiled
           cargo audit --deny warnings --ignore RUSTSEC-2026-0543
 

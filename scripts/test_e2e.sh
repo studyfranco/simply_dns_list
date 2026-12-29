@@ -385,6 +385,39 @@ if ! "$PROJECT_ROOT/scripts/pre_push.sh" >"$WORK_DIR/preflight.log" 2>&1; then
     exit 1
 fi
 
+check_uncompiled() {
+    local label="$1"; shift
+    local out err_file err rc=0
+    err_file="$(mktemp)"
+    out="$(CARGO_TERM_COLOR=never "$@" 2>"$err_file")" || rc=$?
+    err="$(cat "$err_file")"
+    rm -f -- "$err_file"
+    if [[ "$rc" -eq 0 ]]; then
+        if [[ -n "$out" ]]; then
+            err "Forbidden dependency '${label}' detected in dependency tree: $out"
+            exit 1
+        fi
+        if [[ "$err" != *"warning: nothing to print."* ]]; then
+            err "Unexpected empty output from '$*' (stderr: $err)"
+            exit 1
+        fi
+    elif [[ "$rc" -eq 101 ]]; then
+        if [[ "$err" != *"did not match any packages"* ]]; then
+            err "Unexpected '$*' failure (rc=$rc): $err"
+            exit 1
+        fi
+    else
+        err "Unexpected '$*' exit code $rc: $err"
+        exit 1
+    fi
+}
+(
+    cd "$PROJECT_ROOT"
+    [ -f Cargo.lock ] || cargo generate-lockfile --quiet
+    check_uncompiled chrono cargo tree --prefix none --format '{p}' --target all -i chrono
+    check_uncompiled arrow cargo tree --prefix none --format '{p}' --target all -i arrow
+)
+
 log "Building simply_dns_list..."
 if ! (cd "$PROJECT_ROOT" && cargo build --quiet 2>"$WORK_DIR/build.log"); then
     err "cargo build failed:"
