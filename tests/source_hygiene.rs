@@ -2347,6 +2347,8 @@ fn protocol_or_parser_boundary(path: &Path, line: &str, value: &str) -> bool {
             (value.split('.').eq(["ghcr", "io"])
                 && line.trim().strip_prefix("REGISTRY: ") == Some(value))
                 || (value == "github.actor" && line.contains("${{ github.actor }}"))
+                || (value == "steps.image.outputs.name"
+                    && line.contains("${{ steps.image.outputs.name }}"))
         }
         ".forgejo/workflows/ci-rust.yml"
         | ".forgejo/workflows/ci-e2e.yml"
